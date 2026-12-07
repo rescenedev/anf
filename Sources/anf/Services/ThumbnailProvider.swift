@@ -27,21 +27,41 @@ final class ThumbnailProvider {
     /// keeps the generator (and CPU/IO) from being flooded; off-screen cells
     /// just wait their turn or get superseded by `currentID` on arrival.
     private var running = 0
-    private var waiters: [CheckedContinuation<Void, Never>] = []
     private let maxConcurrent = 6
+    /// Requests waiting for a slot. Served NEWEST-first and cancellable: FIFO
+    /// with no cancellation meant a fast scroll through thousands of images
+    /// generated every thumbnail it passed before the ones now on screen.
+    /// Cells cancel their request on reuse, so this normally holds only live
+    /// cells; the bound is a backstop for callers that never cancel.
+    private var waiters = ThumbnailWaitQueue<CheckedContinuation<Bool, Never>>(maxPending: 2_048)
+    private var nextWaiterID: UInt64 = 0
 
-    private func acquire() async {
-        if running < maxConcurrent { running += 1; return }
-        // Resumed by release() which HANDS OFF its slot without decrementing, so the
-        // slot is already counted — don't increment again here.
-        await withCheckedContinuation { waiters.append($0) }
+    /// False = no slot was taken (cancelled, or dropped as the oldest request
+    /// of an overfull queue) — the caller must NOT release().
+    private func acquire() async -> Bool {
+        if Task.isCancelled { return false }
+        if running < maxConcurrent { running += 1; return true }
+        nextWaiterID &+= 1
+        let id = nextWaiterID
+        // Resumed with true by release(), which HANDS OFF its slot without
+        // decrementing, so the slot is already counted — don't increment here.
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+                // Cancelled before we got to register: the onCancel hop below
+                // would find nothing to remove, so bail here instead.
+                if Task.isCancelled { cont.resume(returning: false); return }
+                if let dropped = waiters.push(cont, id: id) { dropped.resume(returning: false) }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in self?.waiters.remove(id: id)?.resume(returning: false) }
+        }
     }
     private func release() {
         // Transfer the slot directly to a waiter rather than decrement-then-let-the-
         // resumed-waiter-reincrement: resume() only schedules the continuation, so in
         // that gap a fresh acquire() could see the lowered count and overshoot the cap.
-        if !waiters.isEmpty {
-            waiters.removeFirst().resume()
+        if let next = waiters.popNewest() {
+            next.resume(returning: true)
         } else {
             running -= 1
         }
@@ -61,11 +81,13 @@ final class ThumbnailProvider {
         let k = key(item.url, side)
         if let hit = cache.object(forKey: k) { return hit }
 
-        await acquire()
+        guard await acquire() else { return nil }
         defer { release() }
         // Re-check the cache: while we waited for a slot another request for the
         // same file may have finished.
         if let hit = cache.object(forKey: k) { return hit }
+        // Cancelled in the gap between being handed the slot and running.
+        if Task.isCancelled { return nil }
 
         let scale = NSScreen.main?.backingScaleFactor ?? 2
         let req = QLThumbnailGenerator.Request(
@@ -75,12 +97,46 @@ final class ThumbnailProvider {
             representationTypes: .thumbnail
         )
 
-        let image: NSImage? = await withCheckedContinuation { cont in
-            generator.generateBestRepresentation(for: req) { rep, _ in
-                cont.resume(returning: rep?.nsImage)
+        // Cancelling the request makes QL call the handler (with an error)
+        // promptly, so the slot frees up for a cell that is still on screen.
+        let generator = generator
+        let image: NSImage? = await withTaskCancellationHandler {
+            await withCheckedContinuation { cont in
+                generator.generateBestRepresentation(for: req) { rep, _ in
+                    cont.resume(returning: rep?.nsImage)
+                }
             }
+        } onCancel: {
+            generator.cancel(req)
         }
         if let image { cache.setObject(image, forKey: k, cost: Self.cost(of: image)) }
         return image
+    }
+}
+
+/// Pending-request order for the thumbnail pool, split out so the policy is
+/// testable without continuations: newest request is served first, a request
+/// can be withdrawn by id, and past `maxPending` the OLDEST one is dropped
+/// (it is the least likely to still be on screen).
+struct ThumbnailWaitQueue<Payload> {
+    let maxPending: Int
+    private var entries: [(id: UInt64, payload: Payload)] = []   // newest last
+
+    init(maxPending: Int) { self.maxPending = max(1, maxPending) }
+
+    var count: Int { entries.count }
+
+    /// Enqueue; returns the payload dropped to stay within `maxPending`, if any.
+    mutating func push(_ payload: Payload, id: UInt64) -> Payload? {
+        entries.append((id, payload))
+        return entries.count > maxPending ? entries.removeFirst().payload : nil
+    }
+
+    mutating func popNewest() -> Payload? { entries.popLast()?.payload }
+
+    /// Withdraw a cancelled request; nil when it already left the queue.
+    mutating func remove(id: UInt64) -> Payload? {
+        guard let i = entries.lastIndex(where: { $0.id == id }) else { return nil }
+        return entries.remove(at: i).payload
     }
 }

@@ -26,19 +26,124 @@ final class CancelFlag: @unchecked Sendable {
 final class FileTransfer {
     static let shared = FileTransfer()
 
-    // Progress HUD state (read by the SwiftUI overlay).
+    // Progress HUD state (read by the SwiftUI overlay). DERIVED from `jobs` by
+    // refreshHUD() — never written directly by a job.
     private(set) var isActive = false
     private(set) var label = ""
     private(set) var fraction: Double = 0
-    private var cancelRequested = false
-    private var cancelFlag: CancelFlag?
-    /// Bumped per job so a stale delayed-HUD task can't resurrect the overlay.
-    private var jobGeneration = 0
-    private var jobDone = true
 
+    /// A running job's handle: its identity in `jobs` plus the cancel flag its
+    /// workers poll. Sendable so off-main work can carry it.
+    struct Job: Sendable {
+        let id: Int
+        let cancel: CancelFlag
+        /// True once Cancel was pressed while THIS job was running.
+        var isCancelled: Bool { cancel.isSet }
+    }
+
+    /// Per-job HUD state. The singleton used to hold ONE job's worth (a single
+    /// cancel flag, a single done bit, a shared "cancel requested"), so a paste
+    /// started during a long trash stole the Cancel button, the first job to
+    /// finish hid the HUD over the one still running, and the "cancelled" alert
+    /// could be blamed on the wrong job.
+    private struct JobState {
+        var label: String
+        var fraction: Double = 0
+        /// The 400ms grace elapsed — this job wants the HUD.
+        var hudDue = false
+        /// Bumped per (re)arm so a stale delayed-HUD task can't resurrect the
+        /// overlay after a pause (the no-Trash confirm) or the job's end.
+        var armGeneration = 0
+        let cancel: CancelFlag
+    }
+    @ObservationIgnored private var jobs: [Int: JobState] = [:]
+    @ObservationIgnored private var nextJobID = 0
+    /// Small jobs never flash UI: the HUD appears only for a job still running
+    /// after this long.
+    private static let hudDelayNanos: UInt64 = 400_000_000
+
+    /// Jobs currently running (HUD shown or not).
+    var activeJobCount: Int { jobs.count }
+
+    /// Cancel EVERY running job. The HUD is one shared overlay with one Cancel
+    /// button and no per-job rows, so "stop" can only honestly mean "stop
+    /// everything in flight"; each job then reports its own cancellation.
     func cancel() {
-        cancelRequested = true
-        cancelFlag?.set()
+        jobs.values.forEach { $0.cancel.set() }
+    }
+
+    // MARK: - Job bookkeeping (shared by transfer, trash, undo, duplicate, batch rename)
+
+    /// Register a job. Its HUD arms itself (delayed); call `endJob` exactly once.
+    func beginJob(label: String) -> Job {
+        nextJobID &+= 1
+        let job = Job(id: nextJobID, cancel: CancelFlag())
+        jobs[job.id] = JobState(label: label, cancel: job.cancel)
+        armHUD(for: job)
+        return job
+    }
+
+    func endJob(_ job: Job) {
+        jobs.removeValue(forKey: job.id)
+        refreshHUD()
+    }
+
+    func setLabel(_ label: String, for job: Job) {
+        update(job) { $0.label = label }
+    }
+
+    /// Ignored once the job has ended — a late progress push from a worker must
+    /// not move another job's bar.
+    func setFraction(_ fraction: Double, for job: Job) {
+        update(job) { $0.fraction = Swift.min(Swift.max(fraction, 0), 1) }
+    }
+
+    /// Take this job's HUD down while one of its modal dialogs is up.
+    func pauseHUD(for job: Job) {
+        update(job) { $0.hudDue = false; $0.armGeneration += 1 }
+    }
+
+    /// Show this job in the HUD if it is still running after the grace period.
+    func armHUD(for job: Job) {
+        update(job) { $0.armGeneration += 1 }
+        guard let generation = jobs[job.id]?.armGeneration else { return }
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: Self.hudDelayNanos)
+            guard let self, self.jobs[job.id]?.armGeneration == generation else { return }
+            self.update(job) { $0.hudDue = true }
+        }
+    }
+
+    /// Throttled progress push from a background worker.
+    nonisolated static func pushFraction(_ f: Double, for job: Job) {
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated { FileTransfer.shared.setFraction(f, for: job) }
+        }
+    }
+
+    private func update(_ job: Job, _ change: (inout JobState) -> Void) {
+        guard var state = jobs[job.id] else { return }
+        change(&state)
+        jobs[job.id] = state
+        refreshHUD()
+    }
+
+    /// Recompute the observable HUD surface from the jobs that are due: visible
+    /// while ANY is running; one job shows its own label and progress, several
+    /// show a count and their mean progress. Assigns only on change so progress
+    /// pushes don't invalidate the overlay for nothing.
+    private func refreshHUD() {
+        let due = jobs.sorted { $0.key < $1.key }.map(\.value).filter(\.hudDue)
+        let newLabel: String
+        switch due.count {
+        case 0:  newLabel = label
+        case 1:  newLabel = due[0].label
+        default: newLabel = L("\(due.count) operations in progress…", "작업 \(due.count)개 진행 중…")
+        }
+        let newFraction = due.isEmpty ? 0 : due.map(\.fraction).reduce(0, +) / Double(due.count)
+        if isActive != !due.isEmpty { isActive = !due.isEmpty }
+        if label != newLabel { label = newLabel }
+        if fraction != newFraction { fraction = newFraction }
     }
 
     /// Copy or move `sources` into `destination`. Asks once about name conflicts,
@@ -46,7 +151,17 @@ final class FileTransfer {
     /// calls `completion` on the main actor.
     func transfer(_ sources: [URL], into destination: URL, move: Bool,
                   completion: @escaping () -> Void = {}) {
-        let sources = sources.filter { $0.deletingLastPathComponent().path != destination.path || !move }
+        let candidates = sources.filter { $0.deletingLastPathComponent().path != destination.path || !move }
+        // A folder can't go into itself or its own subtree: copyItem recurses
+        // A/B/A/B/… until PATH_MAX and leaves the junk tree with no undo record.
+        // Guarded HERE (not per call site) so paste, pane-to-pane copy and drops
+        // all get it — the drop handlers used to be the only ones that checked.
+        let nested = candidates.filter { Self.isSameOrInside(destination, of: $0) }
+        FileOperations.presentFailures(
+            move ? L("Couldn’t move", "이동하지 못했습니다") : L("Couldn’t copy", "복사하지 못했습니다"),
+            nested.map { L("“\($0.lastPathComponent)” can’t be placed inside itself.",
+                           "“\($0.lastPathComponent)” 항목은 자기 자신 안에 넣을 수 없습니다.") })
+        let sources = candidates.filter { !Self.isSameOrInside(destination, of: $0) }
         guard !sources.isEmpty else { completion(); return }
 
         // 1) Resolve name conflicts with EXISTING items at the destination. Only a
@@ -68,9 +183,9 @@ final class FileTransfer {
 
         // 2) Build the (src, dest) plan + any overwrite victims. Within-batch
         // same-name sources always keep both (#76), independent of `policy`.
-        let (plan, overwriteVictims) = Self.buildPlan(sources: sources,
-                                                      destination: destination, policy: policy)
-        guard !plan.isEmpty else { completion(); return }
+        let (fullPlan, overwriteVictims) = Self.buildPlan(sources: sources,
+                                                          destination: destination, policy: policy)
+        guard !fullPlan.isEmpty else { completion(); return }
 
         // Overwrite = trash the existing items first so the destination slot is
         // free for copying. We trash directly (not via FileOperations.moveToTrash)
@@ -78,17 +193,26 @@ final class FileTransfer {
         // below, not recorded as an independent step. If the copy entirely fails
         // the victims are immediately restored from Trash (FT-001 data-loss fix).
         var victimPairs: [(original: URL, trashed: URL)] = []
-        if !overwriteVictims.isEmpty {
-            for url in overwriteVictims {
-                var t: NSURL?
-                do {
-                    try FileManager.default.trashItem(at: url, resultingItemURL: &t)
-                    if let t = t as URL? { victimPairs.append((url, t)) }
-                } catch {
-                    // Trash failed — keep the victim; the copy will likely also fail
-                    // when it tries to write to the occupied path, surfaced below.
-                }
+        var untrashable = Set<String>()
+        var replaceFailures: [String] = []
+        for url in overwriteVictims {
+            var t: NSURL?
+            do {
+                try FileManager.default.trashItem(at: url, resultingItemURL: &t)
+                if let t = t as URL? { victimPairs.append((url, t)) }
+            } catch {
+                // Trash failed (typical on a no-Trash network share) — the existing
+                // item stays, so its source must NOT be copied onto the occupied
+                // slot: drop it from the plan and say why, instead of letting the
+                // copy fail there and its cleanup touch the user's file.
+                untrashable.insert(url.path)
+                replaceFailures.append("\(url.lastPathComponent): \(error.localizedDescription)")
             }
+        }
+        let plan = Self.planSkipping(destinations: untrashable, in: fullPlan)
+        guard !plan.isEmpty else {
+            FileOperations.presentFailures(L("Couldn’t replace", "덮어쓰지 못했습니다"), replaceFailures)
+            completion(); return
         }
 
         // 3) EVERYTHING heavy runs off the main thread; the HUD is time-based —
@@ -98,24 +222,13 @@ final class FileTransfer {
         // nothing more than fraction weighting.
         let verb = move ? L("Moving…", "이동 중…") : L("Copying…", "복사 중…")
 
-        cancelRequested = false
-        let flag = CancelFlag()
-        cancelFlag = flag
-        jobGeneration &+= 1
-        let gen = jobGeneration
-        jobDone = false
-        fraction = 0
-        label = L("Preparing…", "준비 중…")
-
-        Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 400_000_000)
-            guard let self, self.jobGeneration == gen, !self.jobDone else { return }
-            self.isActive = true
-        }
+        let job = beginJob(label: L("Preparing…", "준비 중…"))
+        let flag = job.cancel
 
         Task { [weak self] in
             let result = await Task.detached(priority: .userInitiated) {
-                () -> (done: [(from: URL, to: URL)], undoCreated: [URL], failures: [String]) in
+                () -> (done: [(from: URL, to: URL)], undoCreated: [URL], failures: [String],
+                       incomplete: String?) in
                 let fm = FileManager.default
                 var failures: [String] = []
 
@@ -141,9 +254,8 @@ final class FileTransfer {
                 let workCount = work.count
                 let firstSrc = work[0].src
                 let trackBytes = Self.byteTrackTotal(of: work.map(\.src))
-                await MainActor.run { [weak self] in
-                    self?.label = Self.transferLabel(verb: verb, count: workCount, first: firstSrc)
-                }
+                let jobLabel = Self.transferLabel(verb: verb, count: workCount, first: firstSrc)
+                await MainActor.run { FileTransfer.shared.setLabel(jobLabel, for: job) }
 
                 var done: [(URL, URL)] = []
                 // Byte-accurate progress + mid-file cancel for a few big files
@@ -181,26 +293,25 @@ final class FileTransfer {
                             let push = now - lastBytePush > .milliseconds(80)
                             if push { lastBytePush = now }
                             lock.unlock()
-                            if push {
-                                let f = Swift.min(Double(sum) / Double(total), 0.99)
-                                DispatchQueue.main.async { [weak self] in
-                                    guard let self else { return }
-                                    MainActor.assumeIsolated { if !self.jobDone { self.fraction = f } }
-                                }
-                            }
+                            if push { Self.pushFraction(Swift.min(Double(sum) / Double(total), 0.99), for: job) }
                         }) {
                         case .copied:          okPair = (src, dest)
                         case .cancelled:       break   // Cancel pressed mid-file; partial already removed
                         case .failed(let msg): failure = "\(src.lastPathComponent): \(msg)"
                         }
                     } else {
-                        do {
-                            if move { try FileManager.default.moveItem(at: src, to: dest) }
-                            else    { try FileManager.default.copyItem(at: src, to: dest) }
-                            okPair = (src, dest)
-                        } catch {
-                            failure = "\(src.lastPathComponent): \(error.localizedDescription)"
+                        // A failed MOVE is left exactly as it is: cross-volume it
+                        // is copy-then-delete, and if the delete half is what failed
+                        // the destination may hold the only copy of some files.
+                        var problem: String?
+                        if move {
+                            do { try FileManager.default.moveItem(at: src, to: dest) }
+                            catch { problem = error.localizedDescription }
+                        } else {
+                            problem = Self.copyItemRemovingPartial(from: src, to: dest)
                         }
+                        if let problem { failure = "\(src.lastPathComponent): \(problem)" }
+                        else { okPair = (src, dest) }
                     }
                     lock.lock()
                     if let okPair { done.append(okPair) }
@@ -211,13 +322,7 @@ final class FileTransfer {
                     let push = now - lastPushed > .milliseconds(80) || n == work.count
                     if push { lastPushed = now }
                     lock.unlock()
-                    if push && trackBytes == nil {
-                        let f = Double(n) / Double(work.count)
-                        DispatchQueue.main.async { [weak self] in
-                            guard let self else { return }
-                            MainActor.assumeIsolated { self.fraction = min(f, 1) }
-                        }
-                    }
+                    if push && trackBytes == nil { Self.pushFraction(Double(n) / Double(work.count), for: job) }
                 }
                 // If the destination folder was pre-created for expansion but every
                 // child copy failed, the empty stub directory would be orphaned with
@@ -227,43 +332,58 @@ final class FileTransfer {
                     try? fm.removeItem(at: root)
                     expandedRoot = nil
                 }
+                // The expanded root was made with createDirectory, so it has none
+                // of the source folder's tags, xattrs, permissions or dates. Stamp
+                // them on LAST: adding children bumps the folder's mtime, and a
+                // read-only source mode applied first would block its own children.
+                if let root = expandedRoot { Self.copyFolderMetadata(from: plan[0].src, to: root) }
+                // A kept root that is missing children LOOKS like a finished copy
+                // under its final name — say so in the alert (undo removes it).
+                let incomplete = expandedRoot.flatMap { root in
+                    done.count < workCount
+                        ? Self.incompleteFolderNote(name: root.lastPathComponent,
+                                                    copied: done.count, total: workCount)
+                        : nil
+                }
                 // Undo for an expanded folder targets the top-level destination,
                 // not 26k children.
                 let undoCreated = expandedRoot.map { [$0] } ?? done.map(\.1)
-                return (done, undoCreated, failures)
+                return (done, undoCreated, failures, incomplete)
             }.value
 
             guard let self else { return }
-            self.jobDone = true
-            self.isActive = false
-            if result.done.isEmpty, !victimPairs.isEmpty {
-                // Every item failed to copy — victims are in the Trash but nothing
-                // arrived at the destination. Restore them immediately so the user
-                // doesn't lose data on a failed overwrite (FT-001).
-                await Task.detached(priority: .userInitiated) {
-                    for (original, trashed) in victimPairs {
-                        try? FileManager.default.moveItem(at: trashed, to: original)
-                    }
-                }.value
-            } else if !result.done.isEmpty {
-                // At least some items were copied successfully. Record the victim
-                // trash BEFORE the copy undo so ⌘Z applied in order first removes
-                // the copies, then restores the victims — one logical "revert
-                // overwrite" gesture for the user.
-                if !victimPairs.isEmpty {
-                    FileUndo.shared.record(.trash(victimPairs))
-                }
+            self.endJob(job)
+            // Victims whose replacement never arrived (failed or cancelled before
+            // its turn) go straight back from the Trash — per item, not only when
+            // the WHOLE batch failed: cancelling a 1,000-file Replace after 10 used
+            // to leave 990 originals in the Trash behind a "10 items kept" alert
+            // (FT-001 follow-up). What stays trashed was genuinely replaced.
+            let replacedPairs = await Task.detached(priority: .userInitiated) {
+                Self.restoreUnreplacedVictims(victimPairs)
+            }.value
+            // Record the victim trash BEFORE the copy undo so ⌘Z applied in
+            // order first removes the copies, then restores the victims — one
+            // logical "revert overwrite" gesture for the user. Recorded even
+            // when nothing was copied: a victim that could not be put back (its
+            // slot is occupied by a partial) must not sit in the Trash with no
+            // ⌘Z to bring it home.
+            if !replacedPairs.isEmpty {
+                FileUndo.shared.record(.trash(replacedPairs))
+            }
+            if !result.done.isEmpty {
                 FileUndo.shared.record(move
                     ? .move(result.done.map { (from: $0.from, to: $0.to) })
                     : .created(result.undoCreated))
             }
-            if self.cancelRequested {
+            if job.isCancelled {
                 FileOperations.presentFailures(
                     move ? L("Move cancelled", "이동이 취소되었습니다") : L("Copy cancelled", "복사가 취소되었습니다"),
-                    [L("\(result.done.count) completed item(s) were kept.", "완료된 \(result.done.count)개 항목은 유지됩니다.")])
+                    [result.incomplete
+                        ?? L("\(result.done.count) completed item(s) were kept.", "완료된 \(result.done.count)개 항목은 유지됩니다.")])
             }
+            let incompleteNote = job.isCancelled ? [] : [result.incomplete].compactMap { $0 }
             FileOperations.presentFailures(move ? L("Couldn’t move", "이동하지 못했습니다") : L("Couldn’t copy", "복사하지 못했습니다"),
-                                           result.failures)
+                                           replaceFailures + incompleteNote + result.failures)
             completion()
         }
     }
@@ -282,15 +402,8 @@ final class FileTransfer {
     func trashItems(_ items: [FileItem], completion: @escaping @MainActor () -> Void = {}) {
         guard !items.isEmpty else { completion(); return }
 
-        cancelRequested = false
-        let flag = CancelFlag()
-        cancelFlag = flag
-        jobGeneration &+= 1
-        let gen = jobGeneration
-        jobDone = false
-        fraction = 0
-        label = L("Moving to Trash…", "휴지통으로 이동 중…")
-        armDelayedHUD(generation: gen)
+        let job = beginJob(label: L("Moving to Trash…", "휴지통으로 이동 중…"))
+        let flag = job.cancel
 
         // Trash concurrency is capped at 4 everywhere: unlike a copy, trashItem
         // round-trips the DesktopServices daemon per item, and when that daemon
@@ -326,7 +439,7 @@ final class FileTransfer {
                     let push = now - lastPushed > .milliseconds(80) || n == items.count
                     if push { lastPushed = now }
                     lock.unlock()
-                    if push { Self.pushFraction(Double(n) / Double(items.count)) }
+                    if push { Self.pushFraction(Double(n) / Double(items.count), for: job) }
                 }
                 return (pairs, noTrash, failures)
             }.value
@@ -341,12 +454,11 @@ final class FileTransfer {
             // shares). Finder-style confirmed immediate delete, NOT undoable.
             // Hide the HUD while the modal is up; skip entirely on cancel.
             if !outcome.noTrash.isEmpty, !flag.isSet {
-                self.isActive = false
+                self.pauseHUD(for: job)
                 if FileOperations.confirmPermanentDelete(outcome.noTrash) {
-                    self.fraction = 0
-                    self.label = L("Deleting…", "삭제 중…")
-                    self.jobDone = false
-                    self.armDelayedHUD(generation: gen)
+                    self.setFraction(0, for: job)
+                    self.setLabel(L("Deleting…", "삭제 중…"), for: job)
+                    self.armHUD(for: job)
                     let deleteFailures = await Task.detached(priority: .userInitiated) {
                         () -> [String] in
                         let lock = NSLock()
@@ -367,7 +479,7 @@ final class FileTransfer {
                             let push = now - lastPushed > .milliseconds(80) || n == doomed.count
                             if push { lastPushed = now }
                             lock.unlock()
-                            if push { Self.pushFraction(Double(n) / Double(doomed.count)) }
+                            if push { Self.pushFraction(Double(n) / Double(doomed.count), for: job) }
                         }
                         return failures
                     }.value
@@ -375,9 +487,8 @@ final class FileTransfer {
                 }
             }
 
-            self.jobDone = true
-            self.isActive = false
-            if self.cancelRequested {
+            self.endJob(job)
+            if job.isCancelled {
                 FileOperations.presentFailures(
                     L("Delete cancelled", "삭제가 취소되었습니다"),
                     [L("Items already moved to the Trash stay there (undo restores them).",
@@ -386,239 +497,5 @@ final class FileTransfer {
             FileOperations.presentFailures(L("Couldn’t delete", "삭제하지 못했습니다"), failures)
             completion()
         }
-    }
-
-    /// Show the HUD only if the job is still running after 400ms — small jobs
-    /// never flash UI (same rule as transfer()).
-    private func armDelayedHUD(generation: Int) {
-        Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 400_000_000)
-            guard let self, self.jobGeneration == generation, !self.jobDone else { return }
-            self.isActive = true
-        }
-    }
-
-    /// Throttled item-count progress push from a background worker.
-    private nonisolated static func pushFraction(_ f: Double) {
-        DispatchQueue.main.async {
-            MainActor.assumeIsolated { FileTransfer.shared.fraction = min(f, 1) }
-        }
-    }
-
-    // MARK: - Helpers
-
-    /// Plan (src, dest) pairs for the batch under a conflict `policy`, plus the
-    /// existing items a `.overwrite` should trash first. Two distinct concerns:
-    ///  • collision with an EXISTING on-disk item → governed by `policy`.
-    ///  • collision with a name already claimed by an earlier source in THIS batch
-    ///    (e.g. report.txt from two folders in a Recents/search view) → ALWAYS keep
-    ///    both, independent of `policy`, or one is silently lost (#76 data loss).
-    /// Pure planning (no IO mutation) so it is unit-tested directly across policies.
-    static func buildPlan(sources: [URL], destination: URL, policy: ConflictPolicy)
-        -> (plan: [(src: URL, dest: URL)], victims: [URL]) {
-        var plan: [(src: URL, dest: URL)] = []
-        var victims: [URL] = []
-        var claimed = Set<String>()
-        let fm = FileManager.default
-        for src in sources {
-            let plain = destination.appendingPathComponent(src.lastPathComponent)
-            let claimedInBatch = claimed.contains(plain.path.lowercased())
-            let existsOnDisk = fm.fileExists(atPath: plain.path)
-            let dest: URL
-            if claimedInBatch {
-                // Within-batch duplicate: keep both no matter the policy (#76).
-                dest = FileOperations.uniqueURL(for: src.lastPathComponent, in: destination, reserved: claimed)
-            } else if existsOnDisk {
-                switch policy {
-                case .skip: continue
-                case .overwrite:
-                    victims.append(plain)
-                    dest = plain
-                case .keepBoth:
-                    dest = FileOperations.uniqueURL(for: src.lastPathComponent, in: destination, reserved: claimed)
-                }
-            } else {
-                dest = plain
-            }
-            claimed.insert(dest.path.lowercased())
-            plan.append((src, dest))
-        }
-        return (plan, victims)
-    }
-
-    /// Ask how to resolve name collisions for the batch. `nil` = the user cancelled
-    /// the whole transfer. Headless (tests/self-tests) can't show a modal, so it
-    /// defaults to the safe, non-destructive Keep Both.
-    private func askConflictPolicy(conflictCount: Int, firstName: String) -> ConflictPolicy? {
-        guard NSApplication.shared.isRunning else { return .keepBoth }
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        alert.messageText = conflictCount == 1
-            ? L("An item named “\(firstName)” already exists here.",
-                "“\(firstName)” 항목이 이미 있습니다.")
-            : L("\(conflictCount) items already exist here.",
-                "이미 있는 항목이 \(conflictCount)개입니다.")
-        alert.informativeText = conflictCount == 1
-            ? L("Keep both, replace the existing item, or skip it?",
-                "둘 다 두기, 기존 항목 덮어쓰기, 또는 건너뛰기를 선택하세요.")
-            : L("Apply to all \(conflictCount) conflicting items: keep both, replace, or skip.",
-                "겹치는 \(conflictCount)개 항목 모두에 적용: 둘 다 두기 · 덮어쓰기 · 건너뛰기.")
-        // Keep Both is the default (safest, no data loss). Replace trashes the
-        // existing item (recoverable); Skip leaves it untouched.
-        alert.addButton(withTitle: L("Keep Both", "둘 다 두기"))   // .alertFirstButtonReturn
-        alert.addButton(withTitle: L("Replace", "덮어쓰기"))       // .alertSecondButtonReturn
-        alert.addButton(withTitle: L("Skip", "건너뛰기"))          // .alertThirdButtonReturn
-        alert.addButton(withTitle: L("Cancel", "취소"))
-        switch alert.runModal() {
-        case .alertFirstButtonReturn:  return .keepBoth
-        case .alertSecondButtonReturn: return .overwrite
-        case .alertThirdButtonReturn:  return .skip
-        default:                       return nil   // Cancel
-        }
-    }
-
-    /// Volume identifier for cross-volume move detection (nil on failure). Uses the
-    /// device number (`st_dev`) — `URLResourceValues.volumeIdentifier` is an opaque
-    /// object, never an `Int`, so the old `as? Int` cast was always nil (and made
-    /// every move look same-volume → N-006 never parallelized). Walks up to the
-    /// nearest existing ancestor so a not-yet-created destination still resolves.
-    nonisolated static func volumeID(of url: URL) -> Int? {
-        var dir = url
-        while true {
-            var s = stat()
-            if stat(dir.path, &s) == 0 { return Int(s.st_dev) }
-            let parent = dir.deletingLastPathComponent()
-            if parent.path == dir.path { return nil }   // reached "/" without a hit
-            dir = parent
-        }
-    }
-
-    /// Whether `url`'s volume is local (vs a network share). Defaults to local when
-    /// unknown. Off-main only — `resourceValues` blocks on a stale mount.
-    nonisolated static func isLocalVolume(_ url: URL) -> Bool {
-        (try? url.resourceValues(forKeys: [.volumeIsLocalKey]))?.volumeIsLocal ?? true
-    }
-
-    /// Run `body(0..<count)` with at most `maxConcurrent` running at once. Full-core
-    /// → `concurrentPerform` (only when `useAllCores` is true AND the cap matches
-    /// the core count); capped → a semaphore-bounded dispatch (so a network
-    /// copy/move doesn't open dozens of byte streams over one SMB connection).
-    /// `useAllCores` must be false for network destinations: on a 4-core machine
-    /// a network cap of 4 would otherwise trip the `cap >= activeProcessorCount`
-    /// condition and bypass the semaphore entirely (FT-002 / N-005 regression).
-    /// Blocks the caller until done — call OFF the main thread.
-    nonisolated static func boundedForEach(_ count: Int, maxConcurrent: Int,
-                                           useAllCores: Bool = false,
-                                           _ body: @escaping (Int) -> Void) {
-        let cap = Swift.max(1, maxConcurrent)
-        if count <= 1 || cap == 1 {
-            for i in 0..<count { body(i) }
-            return
-        }
-        if useAllCores && cap >= ProcessInfo.processInfo.activeProcessorCount {
-            DispatchQueue.concurrentPerform(iterations: count, execute: body)
-            return
-        }
-        let sem = DispatchSemaphore(value: cap)
-        let group = DispatchGroup()
-        let q = DispatchQueue.global(qos: .userInitiated)
-        for i in 0..<count {
-            sem.wait()
-            group.enter()
-            q.async { body(i); sem.signal(); group.leave() }
-        }
-        group.wait()
-    }
-
-    /// Total bytes for byte-accurate copy progress — but ONLY for a small batch
-    /// of regular files. Sizing a big tree is the slow path we deliberately
-    /// avoid, so a directory (or >64 items, or empty) returns nil to fall back to
-    /// item-count progress (#63).
-    nonisolated static func byteTrackTotal(of urls: [URL]) -> Int64? {
-        guard (1...64).contains(urls.count) else { return nil }
-        // Logical size (fileSize), NOT allocated size: copyfile preallocates the
-        // destination's allocated blocks to the FULL size up front, so allocated
-        // size can never measure progress — only the logical EOF grows as bytes
-        // land. Polling allocated size pegged the bar near 100% (#63 follow-up).
-        let keys: Set<URLResourceKey> = [.isRegularFileKey, .fileSizeKey]
-        var total: Int64 = 0
-        for url in urls {
-            guard let v = try? url.resourceValues(forKeys: keys), v.isRegularFile == true
-            else { return nil }
-            total += Int64(v.fileSize ?? 0)
-        }
-        return total > 0 ? total : nil
-    }
-
-    enum CopyOutcome: Equatable { case copied, cancelled; case failed(String) }
-
-    /// Copy ONE regular file with `copyfile(3)` + a status callback, which gives
-    /// two things FileManager.copyItem can't: live byte progress, and **mid-file
-    /// cancellation** (Cancel did nothing while a big file was copying — #63).
-    /// COPYFILE_CLONE keeps same-volume copies instant; a partial destination is
-    /// removed on cancel/failure. `onProgress` is the cumulative bytes for THIS
-    /// file.
-    nonisolated static func copyFileCancellable(
-        from src: URL, to dst: URL, cancel: CancelFlag,
-        onProgress: @escaping (Int64) -> Void
-    ) -> CopyOutcome {
-        final class Ctx { let cancel: CancelFlag; let onProgress: (Int64) -> Void
-            init(_ c: CancelFlag, _ p: @escaping (Int64) -> Void) { cancel = c; onProgress = p } }
-        let ctx = Ctx(cancel, onProgress)
-        let state = copyfile_state_alloc()
-        defer { copyfile_state_free(state) }
-
-        let cb: @convention(c) (Int32, Int32, copyfile_state_t?,
-                                UnsafePointer<CChar>?, UnsafePointer<CChar>?,
-                                UnsafeMutableRawPointer?) -> Int32 = { what, stage, st, _, _, ctxPtr in
-            guard let ctxPtr else { return COPYFILE_CONTINUE }
-            let ctx = Unmanaged<Ctx>.fromOpaque(ctxPtr).takeUnretainedValue()
-            if ctx.cancel.isSet { return COPYFILE_QUIT }
-            if what == COPYFILE_COPY_DATA, stage == COPYFILE_PROGRESS, let st {
-                var copied: off_t = 0
-                copyfile_state_get(st, UInt32(COPYFILE_STATE_COPIED), &copied)
-                ctx.onProgress(Int64(copied))
-            }
-            return COPYFILE_CONTINUE
-        }
-        copyfile_state_set(state, UInt32(COPYFILE_STATE_STATUS_CB),
-                           unsafeBitCast(cb, to: UnsafeRawPointer.self))
-        copyfile_state_set(state, UInt32(COPYFILE_STATE_STATUS_CTX),
-                           Unmanaged.passUnretained(ctx).toOpaque())
-
-        let r = copyfile(src.path, dst.path, state, copyfile_flags_t(COPYFILE_ALL | COPYFILE_CLONE))
-        if r == 0 { return .copied }
-        let e = String(cString: strerror(errno))
-        try? FileManager.default.removeItem(at: dst)   // drop any partial copy
-        return cancel.isSet ? .cancelled : .failed(e)
-    }
-
-    /// HUD label: a single item shows its name ("Copying bigfile.zip"); a batch
-    /// shows the count.
-    nonisolated static func transferLabel(verb: String, count: Int, first: URL) -> String {
-        count == 1
-            ? verb + " " + first.lastPathComponent
-            : verb + L(" (\(count) items)", " (\(count)개 항목)")
-    }
-
-    /// Recursive size of `urls` (files + directory contents).
-    nonisolated static func totalSize(of urls: [URL]) -> Int64 {
-        let fm = FileManager.default
-        var total: Int64 = 0
-        let keys: Set<URLResourceKey> = [.isRegularFileKey, .fileSizeKey, .isDirectoryKey]
-        for url in urls {
-            guard let v = try? url.resourceValues(forKeys: keys) else { continue }
-            if v.isDirectory == true {
-                guard let en = fm.enumerator(at: url, includingPropertiesForKeys: Array(keys),
-                                             options: []) else { continue }
-                for case let f as URL in en {
-                    let fv = try? f.resourceValues(forKeys: keys)
-                    if fv?.isRegularFile == true { total += Int64(fv?.fileSize ?? 0) }
-                }
-            } else {
-                total += Int64(v.fileSize ?? 0)
-            }
-        }
-        return total
     }
 }

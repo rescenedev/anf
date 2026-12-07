@@ -10,9 +10,10 @@ final class OCRTextCache: @unchecked Sendable {
 
     private let cond = NSCondition()
     private var map: [String: (mtime: Date, text: String)] = [:]
-    private var lru: [String] = []
     private var inFlight: Set<String> = []
-    private let cap = 512   // OCR text is small; keep plenty cached
+    // OCR text is usually small, so keep plenty cached — but bound the bytes
+    // too: scanned full-page documents are tens of KB each.
+    private var lru = CostBoundedLRU(maxCount: 512, maxCost: 16 * 1024 * 1024)
 
     /// Cached OCR text, recognizing (and caching, including empty results) on
     /// miss. Empty is cached too so text-free images aren't re-OCR'd forever.
@@ -24,8 +25,7 @@ final class OCRTextCache: @unchecked Sendable {
         cond.lock()
         while inFlight.contains(path) { cond.wait() }
         if let hit = map[path], hit.mtime == mtime {
-            lru.removeAll { $0 == path }
-            lru.append(path)
+            lru.touch(path)
             let text = hit.text
             cond.unlock()
             return text.isEmpty ? nil : text
@@ -37,9 +37,9 @@ final class OCRTextCache: @unchecked Sendable {
 
         cond.lock()
         map[path] = (mtime, recognized)
-        lru.removeAll { $0 == path }
-        lru.append(path)
-        while lru.count > cap { map.removeValue(forKey: lru.removeFirst()) }
+        for evicted in lru.insert(path, cost: recognized.utf8.count) {
+            map.removeValue(forKey: evicted)
+        }
         inFlight.remove(path)
         cond.broadcast()
         cond.unlock()

@@ -39,9 +39,11 @@ struct ImagePreview: View {
             ocr = nil; scanned = false
             guard AIFeatures.enabled else { return }   // OCR is an AI feature
             let target = url
-            let text = await Task.detached(priority: .userInitiated) {
-                OCRTextCache.shared.text(for: target)
-            }.value
+            // Accurate OCR is hundreds of ms and blocks its thread — run it on
+            // the preview queue so a photo the cursor merely passes is never
+            // recognized at all (see PreviewWork).
+            let result = await PreviewWork.run { _ in OCRTextCache.shared.text(for: target) }
+            guard let text = result, !Task.isCancelled else { return }
             withAnimation(.easeOut(duration: 0.15)) { ocr = text }
             scanned = true
         }

@@ -119,6 +119,12 @@ runFTPClientTests()
 runFTPLiveCheck()   // no-op unless ANF_FTP_LIVE=1 (hits a real server)
 MainActor.assumeIsolated { runRemoteURLTests() }
 runFixVerificationTests()
+runTerminalStabilityTests()
+runViewStabilityTests()
+runProcessSafetyTests()
+runFileOpsStabilityTests()
+runListingStabilityTests()
+runDataSafetyTests()
 
 print("")
 if T.failures.isEmpty {

@@ -641,7 +641,7 @@ final class CommandPaletteController: NSObject, NSTextFieldDelegate,
         deepTask?.cancel()
         contentTask?.cancel()
         let q = query
-        guard q.count >= 1, let root = workspace?.active.currentURL else {
+        guard isShown, q.count >= 1, let root = workspace?.active.currentURL else {
             searching = false; nameTargets = []; contentTargets = []
             if !deepResults.isEmpty { deepResults = [] }
             return
@@ -667,12 +667,20 @@ final class CommandPaletteController: NSObject, NSTextFieldDelegate,
         let rootPath = root.standardizedFileURL.path
         // 1) Filenames — fuzzy-rank the in-memory index off the main thread.
         // If the index isn't ready, fall back to a per-query fd/mdfind/FileManager.
+        //
+        // BlockingWork, not Task.detached: cancelling `deepTask` never reached a
+        // detached task, so every superseded keystroke left its full-tree `fd`
+        // running (forever, on a dead mount) with a cooperative-pool thread parked
+        // on its pipe — until directory loads starved. Here the cancel flag kills
+        // the child, and the wait sits on a GCD thread.
         deepTask = Task { [weak self] in
-            let ranked = await Task.detached(priority: .userInitiated) { () -> [URL] in
+            let ranked = await BlockingWork.run(qos: .userInitiated) { cancel -> [URL] in
                 func fdFallback() -> [URL] {
-                    PaletteSearch.fdNames(root: root, needle: q, cap: 400)
-                        ?? PaletteSearch.mdfindNames(root: root, needle: q, cap: 400)
-                        ?? PaletteSearch.fmNames(root: root, needle: q, maxDepth: 6, cap: 400)
+                    if cancel.isSet { return [] }
+                    return PaletteSearch.fdNames(root: root, needle: q, cap: 400, cancel: cancel)
+                        ?? PaletteSearch.mdfindNames(root: root, needle: q, cap: 400, cancel: cancel)
+                        ?? PaletteSearch.fmNames(root: root, needle: q, maxDepth: 6, cap: 400,
+                                                 cancel: cancel)
                 }
                 if let pool {
                     // Scope to the focused folder by prefix over the pre-lowered
@@ -698,8 +706,8 @@ final class CommandPaletteController: NSObject, NSTextFieldDelegate,
                     return FuzzyMatch.rank(fdFallback(), query: q, limit: 80)
                 }
                 return FuzzyMatch.rank(fdFallback(), query: q, limit: 80)
-            }.value
-            guard let self, self.query == q else { return }
+            }
+            guard let self, self.isCurrentSearch(q) else { return }
             self.nameTargets = ranked.map { Self.target(for: $0, content: false) }
             self.mergeDeep()
             // The recursive content sweep (ripgrep + doc extraction + OCR + geocode)
@@ -718,6 +726,7 @@ final class CommandPaletteController: NSObject, NSTextFieldDelegate,
 
     /// 2) Contents via ripgrep over the same folder, appended after the divider.
     private func startContentSearch(_ q: String, root: URL) {
+        guard isShown else { return }
         contentScanning = true
         updatePlaceholder()                    // start the footer scan ticker
         contentTask = Task { [weak self] in
@@ -725,36 +734,50 @@ final class CommandPaletteController: NSObject, NSTextFieldDelegate,
             // every core for hundreds of ms — at a lower QoS the UI thread
             // always preempts it, so typing stays smooth. Target construction
             // (one stat per hit) also stays off the main thread here.
-            let targets = await Task.detached(priority: .utility) { () -> [Target] in
+            // Cancellation reaches every stage (see startDeepSearch): rg/mdfind are
+            // killed, and the doc/OCR sweeps stop at the next file.
+            let targets = await BlockingWork.run(qos: .utility) { cancel -> [Target] in
                 // ripgrep (text) → mdfind fallback, plus document body extraction.
-                let textHits = PaletteSearch.rgContent(root: root, needle: q, cap: 40)
-                    ?? PaletteSearch.mdfindContent(root: root, needle: q, cap: 40)
-                let docHits = PaletteSearch.docContent(root: root, needle: q, cap: 25)
+                let textHits = PaletteSearch.rgContent(root: root, needle: q, cap: 40, cancel: cancel)
+                    ?? PaletteSearch.mdfindContent(root: root, needle: q, cap: 40, cancel: cancel)
+                let docHits = PaletteSearch.docContent(root: root, needle: q, cap: 25, cancel: cancel)
                 // On-device OCR + image classification: text inside screenshots
                 // and visual content ("강아지", "음식"). Higher cap — a photo
                 // album can legitimately have many matches.
-                let imageHits = PaletteSearch.imageContent(root: root, needle: q, cap: 40)
+                let imageHits = PaletteSearch.imageContent(root: root, needle: q, cap: 40,
+                                                           cancel: cancel)
+                if cancel.isSet { return [] }
                 var seen = Set<String>()
                 return (textHits + docHits + imageHits)
                     .filter { seen.insert($0.standardizedFileURL.path).inserted }
                     .map { Self.target(for: $0, content: true) }
-            }.value
+            }
             // Location search (opt-in): photos taken near the named place, via
             // local EXIF GPS + one geocode of the query.
             var allTargets = targets
-            if GeoSearch.enabled {
+            if GeoSearch.enabled, !Task.isCancelled {
                 let geo = await GeoSearch.imagesNear(place: q, root: root, cap: 40)
                 var seen = Set(allTargets.map { $0.url.standardizedFileURL.path })
                 for u in geo where seen.insert(u.standardizedFileURL.path).inserted {
                     allTargets.append(Self.target(for: u, content: true))
                 }
             }
-            guard let self, self.query == q else { return }
+            guard let self, self.isCurrentSearch(q) else { return }
             self.contentTargets = allTargets
             self.searching = false
             self.contentScanning = false
             self.mergeDeep()
         }
+    }
+
+    /// Whether a search continuation resuming after an `await` may still touch
+    /// the UI. Comparing the query alone is not enough: hide() clears nothing
+    /// in the field, so a search still in flight when Esc was pressed used to
+    /// resume, set `contentScanning` and restart the 35 ms ticker on a hidden
+    /// palette — the next open then showed "Searching contents" over the empty
+    /// state. A cancelled (superseded or closed) search must do nothing.
+    private func isCurrentSearch(_ q: String) -> Bool {
+        !Task.isCancelled && isShown && query == q
     }
 
     private func mergeDeep() {

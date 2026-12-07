@@ -77,7 +77,13 @@ enum FileItemMenu {
         // Colour tags submenu (Finder parity).
         let tagItem = NSMenuItem(title: L("Tags", "태그"), action: nil, keyEquivalent: "")
         let tagMenu = NSMenu()
-        let active = Set(model.selectedItems.flatMap { FileTags.tags(of: $0.url) })
+        // Checkmarks need a synchronous tag read per selected file, on main,
+        // before the menu can appear — ⌘A in a 26k NAS folder then right-click
+        // was 26k resourceValues round-trips. Past the cap the items show
+        // unchecked; toggling still works (it reads each file off-main).
+        let active: Set<String> = Self.showsTagCheckmarks(selectionCount: model.selection.count)
+            ? Set(model.selectedItems.flatMap { FileTags.tags(of: $0.url) })
+            : []
         for (name, color) in FileTags.standard {
             let mi = NSMenuItem(title: name, action: #selector(MenuTarget.fire), keyEquivalent: "")
             let t = MenuTarget { model.toggleTag(name) }
@@ -113,6 +119,14 @@ enum FileItemMenu {
         menu.addItem(.separator())
         add(L("Move to Trash", "휴지통으로 이동")) { model.trashSelection() }
         return menu
+    }
+
+    /// Largest selection whose tags are read synchronously to pre-check the
+    /// Tags submenu (tested).
+    nonisolated static let tagCheckmarkSelectionCap = 64
+
+    nonisolated static func showsTagCheckmarks(selectionCount: Int) -> Bool {
+        selectionCount <= tagCheckmarkSelectionCap
     }
 
     /// Menu for empty space inside a folder.

@@ -34,11 +34,15 @@ struct DocxPreview: View {
         .task(id: url) {
             blocks = nil
             let target = url
-            blocks = await Task.detached(priority: .userInitiated) {
-                target.pathExtension.lowercased() == "hwpx"
+            // Unzip + XML parse block their thread — preview queue, skipped
+            // entirely when the selection moves on first (see PreviewWork).
+            let result = await PreviewWork.run { _ -> Handoff<[DocxBlock]> in
+                Handoff(target.pathExtension.lowercased() == "hwpx"
                     ? HwpxStructure.parse(hwpxAt: target)
-                    : DocxStructure.parse(docxAt: target)
-            }.value
+                    : DocxStructure.parse(docxAt: target))
+            }
+            guard let parsed = result?.value, !Task.isCancelled else { return }
+            blocks = parsed
         }
     }
 
@@ -67,8 +71,12 @@ struct DocxPreview: View {
             }
             .padding(.leading, CGFloat(level) * fontSize * 1.2)
         case .table(let rows):
+            // Not lazy (rows need a shared, content-sized grid), so the row
+            // count is capped: a 5,000-row table used to build every cell —
+            // each a selectable Text — on main the moment it scrolled into view.
+            let limit = DocxTableLimit.split(rowCount: rows.count)
             VStack(spacing: 0) {
-                ForEach(Array(rows.enumerated()), id: \.offset) { i, row in
+                ForEach(Array(rows.prefix(limit.shown).enumerated()), id: \.offset) { i, row in
                     if i > 0 { Divider() }
                     HStack(alignment: .top, spacing: 0) {
                         ForEach(Array(row.enumerated()), id: \.offset) { j, cell in
@@ -81,6 +89,14 @@ struct DocxPreview: View {
                         }
                     }
                     .fixedSize(horizontal: false, vertical: true)
+                }
+                if limit.hidden > 0 {
+                    Divider()
+                    Text(L("… \(limit.hidden) more rows", "… 외 \(limit.hidden)개 행"))
+                        .font(.system(size: fontSize - 1))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 10).padding(.vertical, 7)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
             .background(Color.primary.opacity(0.03))
@@ -98,5 +114,17 @@ struct DocxPreview: View {
             out += a
         }
         return out
+    }
+}
+
+/// How many rows of one docx/hwpx table the inspector renders (tested). The
+/// rest collapse into a "… N more rows" footer — the preview is for
+/// recognizing a document, not reading a 5,000-row ledger.
+enum DocxTableLimit {
+    static let maxRows = 200
+
+    static func split(rowCount: Int) -> (shown: Int, hidden: Int) {
+        let shown = min(max(rowCount, 0), maxRows)
+        return (shown, max(rowCount, 0) - shown)
     }
 }

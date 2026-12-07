@@ -42,25 +42,64 @@ enum FileOperations {
         case failed(String)
     }
 
+    /// What makes a file THAT file across a rename: device + inode. Trashing is
+    /// a same-volume rename, so the trashed entry keeps the identity the
+    /// original had — whatever name the Trash gave it.
+    struct FileIdentity: Equatable, Sendable {
+        let device: dev_t
+        let inode: ino_t
+
+        /// nil when the entry can't be stat'ed. `lstat`: a symlink is itself.
+        init?(of url: URL) {
+            var s = stat()
+            guard lstat(url.path, &s) == 0 else { return nil }
+            device = s.st_dev
+            inode = s.st_ino
+        }
+    }
+
+    /// Find the entry in `dirs` that IS `identity` — the fallback for a driver
+    /// that trashes without reporting where. Matching by NAME paired the wrong
+    /// file: when the Trash already held a same-named item the new arrival was
+    /// renamed, the lookup found the OLDER one, and undo "restored" a file the
+    /// user had thrown away long ago. No proof of identity → nil (untracked).
+    nonisolated static func locateTrashed(_ identity: FileIdentity?, in dirs: [URL]) -> URL? {
+        guard let identity else { return nil }
+        let fm = FileManager.default
+        for dir in dirs {
+            let entries = (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
+            if let hit = entries.first(where: { FileIdentity(of: $0) == identity }) { return hit }
+        }
+        return nil
+    }
+
+    /// Trash `url`; returns where it landed, or nil when it is gone but its
+    /// Trash location can't be proven (so it must not be paired for undo).
+    /// Throws exactly what `trashItem` throws. Thread-safe; off-main for bulk.
+    nonisolated static func trashTracked(_ url: URL, trashDir: URL?) throws -> URL? {
+        let fm = FileManager.default
+        // Captured BEFORE trashing — afterwards there is nothing left to stat.
+        let identity = FileIdentity(of: url)
+        var trashedURL: NSURL?
+        try fm.trashItem(at: url, resultingItemURL: &trashedURL)
+        if let t = trashedURL as URL? { return t }
+        // trashItem succeeded but didn't report the trash location (observed on
+        // some AFP/third-party volume drivers — FO-001). Look in the Trash this
+        // volume uses (external/network volumes have their own), resolved via
+        // the parent since the item itself is gone — and only on this rare
+        // path, so the common case pays no extra round trip.
+        let volumeTrash = try? fm.url(for: .trashDirectory, in: .userDomainMask,
+                                      appropriateFor: url.deletingLastPathComponent(), create: false)
+        return locateTrashed(identity, in: [volumeTrash, trashDir].compactMap { $0 })
+    }
+
     /// Try to trash a single item. Thread-safe (FileManager is), so bulk callers
     /// can run it off the main thread — 9,780 trashItem round-trips on an SMB
     /// share beachballed the UI for minutes when looped on the main actor.
     nonisolated static func trashOne(_ item: FileItem, trashDir: URL?) -> TrashOutcome {
         do {
-            var trashedURL: NSURL?
-            try FileManager.default.trashItem(at: item.url, resultingItemURL: &trashedURL)
-            if let t = trashedURL as URL? {
-                return .trashed(original: item.url, trashed: t)
-            }
-            if let dir = trashDir {
-                // trashItem succeeded but didn't report the trash location (observed
-                // on some AFP/third-party volume drivers — FO-001). Search the Trash
-                // for a file with the same name so undo can still restore it.
-                let name = item.url.lastPathComponent
-                if let found = try? FileManager.default.contentsOfDirectory(at: dir,
-                    includingPropertiesForKeys: nil).first(where: { $0.lastPathComponent == name }) {
-                    return .trashed(original: item.url, trashed: found)
-                }
+            if let trashed = try trashTracked(item.url, trashDir: trashDir) {
+                return .trashed(original: item.url, trashed: trashed)
             }
             return .trashedUntracked
         } catch let error as NSError
@@ -145,29 +184,74 @@ enum FileOperations {
     @discardableResult
     static func rename(_ item: FileItem, to newName: String, recordUndo: Bool = true) -> URL? {
         let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Blank or unchanged is "the user backed out", not an error — no alert.
         guard !trimmed.isEmpty, trimmed != item.name else { return nil }
-        let dest = item.url.deletingLastPathComponent().appendingPathComponent(trimmed)
-        do {
-            try FileManager.default.moveItem(at: item.url, to: dest)
+        switch renameOne(item.url, to: trimmed) {
+        case .renamed(let dest):
             if recordUndo { FileUndo.shared.record(.move([(from: item.url, to: dest)])) }
             return dest
-        } catch {
-            presentFailures(L("Couldn’t rename", "이름을 바꾸지 못했습니다"), ["\(item.name): \(error.localizedDescription)"])
+        case .unchanged:
             return nil
+        case .failed(let why):
+            presentFailures(L("Couldn’t rename", "이름을 바꾸지 못했습니다"), [why])
+            return nil
+        }
+    }
+
+    enum RenameOutcome: Sendable, Equatable {
+        case renamed(URL)
+        case unchanged
+        /// "<old name>: <reason>" — ready for the failure alert.
+        case failed(String)
+    }
+
+    /// The per-item rename unit behind every entry point: validates the name
+    /// (FileNameRules — one component, never a path), then renames in place.
+    /// No UI, no undo record: callers decide how to report and coalesce.
+    /// Thread-safe, so a batch can run it off the main thread.
+    nonisolated static func renameOne(_ url: URL, to newName: String) -> RenameOutcome {
+        let oldName = url.lastPathComponent
+        switch FileNameRules.validated(newName) {
+        case .failure(let problem):
+            return .failed("\(oldName): \(problem.message)")
+        case .success(let name):
+            guard name != oldName else { return .unchanged }
+            let dest = url.deletingLastPathComponent().appendingPathComponent(name)
+            do {
+                try FileManager.default.moveItem(at: url, to: dest)
+                return .renamed(dest)
+            } catch {
+                return .failed("\(oldName): \(error.localizedDescription)")
+            }
         }
     }
 
     /// Returns the created copy URLs so the caller can select them (issue #31:
     /// after ⌘D the copy is selected, ready to move/copy to the other pane).
+    /// SYNCHRONOUS — for small batches and tests; the app's ⌘D goes through
+    /// `duplicateInBackground`, which runs the same unit off the main thread.
     @discardableResult
     static func duplicate(_ items: [FileItem]) -> [URL] {
+        let result = performDuplicate(items.map(\.url))
+        if !result.created.isEmpty { FileUndo.shared.record(.created(result.created)) }
+        presentFailures(L("Couldn’t duplicate", "복제하지 못했습니다"), result.failures)
+        return result.created
+    }
+
+    /// The copy loop behind both duplicate entry points. No UI, no undo record.
+    /// `cancel` is polled between items; `onProgress` gets the count finished.
+    /// Thread-safe — run it off the main thread for anything that may be slow.
+    nonisolated static func performDuplicate(
+        _ urls: [URL], cancel: CancelFlag? = nil, onProgress: ((Int) -> Void)? = nil
+    ) -> (created: [URL], failures: [String]) {
         let fm = FileManager.default
         var created: [URL] = []
         var failures: [String] = []
-        for item in items {
-            let dir = item.url.deletingLastPathComponent()
-            let base = item.url.deletingPathExtension().lastPathComponent
-            let ext = item.url.pathExtension
+        for (index, url) in urls.enumerated() {
+            if cancel?.isSet == true { break }
+            let dir = url.deletingLastPathComponent()
+            let base = url.deletingPathExtension().lastPathComponent
+            let ext = url.pathExtension
             // appendingPathExtension("") is undefined — on some runtime versions it
             // appends a trailing dot producing "Makefile copy." (FO-002). Build the
             // name via string interpolation (same as uniqueURL) when there's no ext.
@@ -181,16 +265,16 @@ enum FileOperations {
                     : dir.appendingPathComponent("\(base) copy \(n)").appendingPathExtension(ext)
                 n += 1
             }
-            do {
-                try fm.copyItem(at: item.url, to: dest)
+            // A folder copy that dies midway must not leave a half "x copy"
+            // behind looking finished — the helper removes only what it created.
+            if let problem = FileTransfer.copyItemRemovingPartial(from: url, to: dest) {
+                failures.append("\(url.lastPathComponent): \(problem)")
+            } else {
                 created.append(dest)
-            } catch {
-                failures.append("\(item.name): \(error.localizedDescription)")
             }
+            onProgress?(index + 1)
         }
-        if !created.isEmpty { FileUndo.shared.record(.created(created)) }
-        presentFailures(L("Couldn’t duplicate", "복제하지 못했습니다"), failures)
-        return created
+        return (created, failures)
     }
 
     /// Next available "name", "name 2", "name 3"… in `dir`. `reserved` holds
@@ -210,9 +294,14 @@ enum FileOperations {
         return url
     }
 
+    /// Test seam: sees every failure batch that would raise an alert, so tests
+    /// can assert "ONE alert for the batch" without a modal. Never set in the app.
+    static var failureObserver: ((_ title: String, _ failures: [String]) -> Void)?
+
     /// One alert for a batch of failures — errors must never be silent.
     static func presentFailures(_ title: String, _ failures: [String]) {
         guard !failures.isEmpty else { return }
+        failureObserver?(title, failures)
         // Headless (unit tests, self-tests): a modal alert would hang — log instead.
         guard NSApplication.shared.isRunning else {
             NSLog("[anf] %@: %@", title, failures.joined(separator: "; "))

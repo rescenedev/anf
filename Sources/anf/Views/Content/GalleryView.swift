@@ -193,6 +193,7 @@ private final class FilmstripItem: NSCollectionViewItem {
     private let thumb = NSImageView()
     private let name = NSTextField(labelWithString: "")
     private var currentID: FileItem.ID?
+    private var thumbTask: Task<Void, Never>?
     var onDoubleClick: (() -> Void)?
 
     override func loadView() {
@@ -229,10 +230,13 @@ private final class FilmstripItem: NSCollectionViewItem {
         name.stringValue = item.displayName
         thumb.image = ThumbnailProvider.shared.cached(for: item, side: 144)
             ?? IconProvider.shared.icon(for: item)
+        // Withdraw the previous file's request on reuse (see IconItem).
+        thumbTask?.cancel()
+        thumbTask = nil
         if item.supportsThumbnail,
            ThumbnailProvider.shared.cached(for: item, side: 144) == nil {
             let id = item.id
-            Task { [weak self] in
+            thumbTask = Task { [weak self] in
                 guard let image = await ThumbnailProvider.shared.thumbnail(for: item, side: 144),
                       let self, self.currentID == id else { return }
                 self.thumb.image = image
@@ -247,6 +251,8 @@ private final class FilmstripItem: NSCollectionViewItem {
 
     override func prepareForReuse() {
         super.prepareForReuse()
+        thumbTask?.cancel()
+        thumbTask = nil
         currentID = nil
     }
 

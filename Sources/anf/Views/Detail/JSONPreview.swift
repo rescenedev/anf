@@ -96,12 +96,19 @@ struct JSONPreview: View {
         }
         .task(id: "\(url.path)|\(fontSize)") {
             let cap = byteCap, size = fontSize
-            let result = await Task.detached(priority: .userInitiated) { () -> Handoff<NSAttributedString?> in
-                guard let data = try? Data(contentsOf: url, options: .mappedIfSafe),
-                      data.count <= cap,
-                      let pretty = JSONPretty.prettyString(data) else { return Handoff(nil) }
+            let target = url
+            // Reads at most cap+1 bytes: an over-cap file is detected without
+            // loading it (it used to be read whole just to compare its size).
+            let outcome = await PreviewWork.run { cancel -> Handoff<NSAttributedString?> in
+                guard let read = BoundedFileRead.read(target, cap: cap, isCancelled: { cancel.isSet }),
+                      !read.truncated,
+                      let pretty = JSONPretty.prettyString(read.data),
+                      !cancel.isSet else { return Handoff(nil) }
                 return Handoff(JSONPretty.highlight(pretty, fontSize: size))
-            }.value.value
+            }
+            // nil = cancelled (selection moved on) — not "invalid JSON".
+            guard let outcome, !Task.isCancelled else { return }
+            let result = outcome.value
             if let result { rich = result; fallback = false }
             else { fallback = true }
         }

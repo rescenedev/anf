@@ -1,12 +1,94 @@
 import Foundation
 
+/// Where potentially-blocking filesystem calls run instead of the Swift
+/// cooperative pool. That pool is only core-count wide and its threads must
+/// never block: a directory read, `statfs` or volume `resourceValues` against a
+/// dead network mount sits in the kernel for the mount's full timeout (tens of
+/// seconds), and a quad workspace parked on an offline NAS could park enough of
+/// them to starve listings and sorts for perfectly healthy local panes.
+///
+/// Each lane is a concurrent GCD queue with a hard cap on in-flight jobs (the
+/// rest wait FIFO), so a dead mount can pin at most `width` threads — GCD's own
+/// thread ceiling is shared with the whole app. Listings and probes get separate
+/// lanes so a pile of stuck probes can't delay a listing, or the reverse.
+final class BlockingIO: @unchecked Sendable {
+    /// Directory reads — the path a navigation waits on.
+    static let listing = BlockingIO(label: "anf.io.listing", width: 16, qos: .userInitiated)
+    /// Small volume/path questions (free space, locality, reachability).
+    static let probe = BlockingIO(label: "anf.io.probe", width: 16, qos: .utility)
+
+    private let queue: DispatchQueue
+    private let width: Int
+    private let lock = NSLock()
+    private var running = 0
+    private var waiting: [@Sendable () -> Void] = []
+
+    init(label: String, width: Int, qos: DispatchQoS) {
+        self.queue = DispatchQueue(label: label, qos: qos, attributes: .concurrent)
+        self.width = max(1, width)
+    }
+
+    /// Run `work` on this lane and resume the caller with its result. The
+    /// awaiting task suspends (freeing its cooperative thread) for as long as
+    /// the syscall blocks.
+    func run<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T {
+        await withCheckedContinuation { cont in
+            submit { cont.resume(returning: work()) }
+        }
+    }
+
+    /// Callback form of `run`, for callers that aren't async.
+    func submit(_ job: @escaping @Sendable () -> Void) {
+        lock.lock()
+        if running < width {
+            running += 1
+            lock.unlock()
+            start(job)
+        } else {
+            waiting.append(job)
+            lock.unlock()
+        }
+    }
+
+    private func start(_ job: @escaping @Sendable () -> Void) {
+        queue.async {
+            job()
+            self.finished()
+        }
+    }
+
+    /// A slot freed up: hand it straight to the oldest waiter, if any.
+    private func finished() {
+        lock.lock()
+        if waiting.isEmpty {
+            running -= 1
+            lock.unlock()
+        } else {
+            let next = waiting.removeFirst()
+            lock.unlock()
+            start(next)
+        }
+    }
+}
+
+/// One directory read. `complete == false` means the folder could not be read in
+/// full (it vanished, the volume dropped mid-read, permission was refused…) —
+/// `items` is then EMPTY, never a truncated listing, so nothing half-read can be
+/// painted or cached as if it were the whole folder.
+struct DirectoryListing: Sendable {
+    let items: [FileItem]
+    let complete: Bool
+
+    static let failed = DirectoryListing(items: [], complete: false)
+}
+
 /// Directory loading off the main thread. Stateless + Sendable.
 struct FileSystemService: Sendable {
 
     /// Reads the contents of `url`, prefetching all resource keys in one shot so each
-    /// `FileItem` is built without extra stat() calls. Runs on a background task.
+    /// `FileItem` is built without extra stat() calls. Runs off the cooperative pool.
     func contents(of url: URL, showHidden: Bool) async -> [FileItem] {
-        await Task.detached(priority: .userInitiated) {
+        await BlockingIO.listing.run {
             let fm = FileManager.default
             var options: FileManager.DirectoryEnumerationOptions = [.skipsSubdirectoryDescendants]
             if !showHidden { options.insert(.skipsHiddenFiles) }
@@ -18,61 +100,82 @@ struct FileSystemService: Sendable {
             ) else { return [] }
 
             return urls.compactMap { FileItem(url: $0) }
-        }.value
+        }
     }
 
     /// Fast first-pass listing: only the keys needed to render names and sort
     /// (folder-ness), so a directory with tens of thousands of entries paints
-    /// almost instantly. The full `contents(of:)` pass enriches it afterwards.
+    /// almost instantly. A folder that can't be read yields `[]`; use
+    /// `listFast` when that must be told apart from a genuinely empty one.
     func contentsFast(of url: URL, showHidden: Bool) async -> [FileItem] {
-        await Task.detached(priority: .userInitiated) {
-            // In a vault, the .git store and .gitignore are anf's plumbing — drop
-            // them unconditionally (even with hidden files shown) so the user
-            // never sees that Git is running underneath.
-            let vault = VaultService.isVault(url)
-            @inline(__always) func vaultHidden(_ name: String) -> Bool {
-                vault && (name == ".git" || name == ".gitignore")
-            }
-            // Windows leaves $RECYCLE.BIN-style clutter on volumes it touches;
-            // hide it with dot-files unless "show hidden" is on (issue #53).
-            @inline(__always) func winHidden(_ name: String) -> Bool {
-                !showHidden && WindowsSystemFiles.isHidden(name)
-            }
-            // Native bulk read (no per-item stat). Falls back to FileManager only
-            // if getattrlistbulk is unavailable for this volume.
-            if let entries = FastDirRead.list(path: url.path) {
-                let parentPath = url.path
-                // Build the items across all cores — URL construction alone is
-                // ~100ms for 26k entries, so parallelising it is a real win.
-                var out = [FileItem?](repeating: nil, count: entries.count)
-                out.withUnsafeMutableBufferPointer { buf in
-                    DispatchQueue.concurrentPerform(iterations: entries.count) { i in
-                        let e = entries[i]
-                        if (showHidden || !e.isHidden) && !vaultHidden(e.name) && !winHidden(e.name) {
-                            buf[i] = FileItem.fast(parentPath: parentPath, entry: e)
-                        }
+        await listFast(of: url, showHidden: showHidden).items
+    }
+
+    /// `contentsFast` plus whether the read actually covered the whole folder.
+    func listFast(of url: URL, showHidden: Bool) async -> DirectoryListing {
+        await BlockingIO.listing.run { Self.listFastSync(of: url, showHidden: showHidden) }
+    }
+
+    /// Sync body of `listFast` — blocks for as long as the volume does, so only
+    /// ever call it from a `BlockingIO` lane (or a test).
+    static func listFastSync(of url: URL, showHidden: Bool) -> DirectoryListing {
+        // In a vault, the .git store and .gitignore are anf's plumbing — drop
+        // them unconditionally (even with hidden files shown) so the user
+        // never sees that Git is running underneath.
+        let vault = VaultService.isVault(url)
+        @inline(__always) func vaultHidden(_ name: String) -> Bool {
+            vault && (name == ".git" || name == ".gitignore")
+        }
+        // Windows leaves $RECYCLE.BIN-style clutter on volumes it touches;
+        // hide it with dot-files unless "show hidden" is on (issue #53).
+        @inline(__always) func winHidden(_ name: String) -> Bool {
+            !showHidden && WindowsSystemFiles.isHidden(name)
+        }
+        // Native bulk read (no per-item stat). Falls back to FileManager if
+        // getattrlistbulk is unavailable for this volume — or broke part-way,
+        // in which case the half-read entries are discarded, not shown.
+        if let entries = FastDirRead.list(path: url.path) {
+            let parentPath = url.path
+            // Build the items across all cores — URL construction alone is
+            // ~100ms for 26k entries, so parallelising it is a real win.
+            var out = [FileItem?](repeating: nil, count: entries.count)
+            out.withUnsafeMutableBufferPointer { buf in
+                // Each iteration writes only its own slot, so sharing the
+                // buffer across the workers is race-free.
+                nonisolated(unsafe) let slots = buf
+                DispatchQueue.concurrentPerform(iterations: entries.count) { i in
+                    let e = entries[i]
+                    if (showHidden || !e.isHidden) && !vaultHidden(e.name) && !winHidden(e.name) {
+                        slots[i] = FileItem.fast(parentPath: parentPath, entry: e)
                     }
                 }
-                return out.compactMap { $0 }
             }
-            let fm = FileManager.default
-            var options: FileManager.DirectoryEnumerationOptions = [.skipsSubdirectoryDescendants]
-            if !showHidden { options.insert(.skipsHiddenFiles) }
-            guard let urls = try? fm.contentsOfDirectory(
-                at: url,
-                includingPropertiesForKeys: Array(FileItem.fastKeys),
-                options: options
-            ) else { return [] }
-            return urls.compactMap { u in
-                let name = u.lastPathComponent
-                return (vaultHidden(name) || winHidden(name)) ? nil : FileItem(fastURL: u)
-            }
-        }.value
+            return DirectoryListing(items: out.compactMap { $0 }, complete: true)
+        }
+        let fm = FileManager.default
+        var options: FileManager.DirectoryEnumerationOptions = [.skipsSubdirectoryDescendants]
+        if !showHidden { options.insert(.skipsHiddenFiles) }
+        guard let urls = try? fm.contentsOfDirectory(
+            at: url,
+            includingPropertiesForKeys: Array(FileItem.fastKeys),
+            options: options
+        ) else { return .failed }
+        let items = urls.compactMap { u -> FileItem? in
+            let name = u.lastPathComponent
+            return (vaultHidden(name) || winHidden(name)) ? nil : FileItem(fastURL: u)
+        }
+        return DirectoryListing(items: items, complete: true)
     }
 
     /// Recursively sum the allocated size of everything under `url`. Off the main thread.
     func directorySize(of url: URL) async -> Int64 {
-        await Task.detached(priority: .utility) { Self.directorySizeSync(of: url) }.value
+        // A whole-tree walk can run for minutes (and hang on a dead mount), so
+        // it gets neither a cooperative thread nor one of the bounded lanes.
+        await withCheckedContinuation { cont in
+            DispatchQueue.global(qos: .utility).async {
+                cont.resume(returning: Self.directorySizeSync(of: url))
+            }
+        }
     }
 
     /// Sync body: NSDirectoryEnumerator's iteration is sync-only API, so keep the
@@ -187,25 +290,65 @@ struct FileSystemService: Sendable {
     }
 
     /// Sort a snapshot. Directories always float to the top, matching Finder behaviour.
+    ///
+    /// Descending is the ascending comparison with its operands SWAPPED, never
+    /// `!ascending(a, b)`: negation answers "a before b" for equal keys in both
+    /// directions, which is not a strict weak ordering — and every folder ties
+    /// on size 0, so sorting a folder-heavy listing by size was undefined
+    /// behaviour for the sort (arbitrary order that changed between reloads).
+    /// Ties fall back to name order, then to input position, so equal keys
+    /// always come out the same way.
     func sorted(_ items: [FileItem], by order: SortOrder) -> [FileItem] {
-        items.sorted { a, b in
+        // Size and kind tie constantly (a 26k folder-only listing sorted by size
+        // is nothing BUT ties), so name-order the input once and let the index
+        // tiebreak below BE the name tiebreak — far cheaper than a collation
+        // call per tied pair. Dates rarely tie, so there the pre-pass would be
+        // pure overhead; a tie falls back to comparing the two names directly.
+        let presorted = order.key == .size || order.key == .kind
+        let base = presorted ? Self.fastNameSort(items, ascending: true) : items
+        let compare = Self.comparator(for: order.key)
+        let nameBreaksTies = order.key == .dateModified
+        let indexed = base.indices.sorted { i, j in
+            let a = base[i], b = base[j]
             if a.isBrowsableContainer != b.isBrowsableContainer {
                 return a.isBrowsableContainer
             }
-            let result: Bool
-            switch order.key {
-            case .name:
-                result = a.name.localizedStandardCompare(b.name) == .orderedAscending
-            case .dateModified:
-                result = a.modified < b.modified
-            case .size:
-                result = a.size < b.size
-            case .kind:
-                let ka = a.contentType?.localizedDescription ?? a.ext
-                let kb = b.contentType?.localizedDescription ?? b.ext
-                result = ka.localizedStandardCompare(kb) == .orderedAscending
+            switch order.ascending ? compare(a, b) : compare(b, a) {
+            case .orderedAscending: return true
+            case .orderedDescending: return false
+            case .orderedSame: break
             }
-            return order.ascending ? result : !result
+            if nameBreaksTies {
+                switch a.name.localizedStandardCompare(b.name) {
+                case .orderedAscending: return true
+                case .orderedDescending: return false
+                case .orderedSame: break
+                }
+            }
+            return i < j
+        }
+        return indexed.map { base[$0] }
+    }
+
+    /// Three-way ascending comparison for `key` — three-way (not a Bool) so a
+    /// tie is visible to the caller and each pair is compared only once.
+    private static func comparator(for key: SortKey) -> (FileItem, FileItem) -> ComparisonResult {
+        func threeWay<V: Comparable>(_ x: V, _ y: V) -> ComparisonResult {
+            x < y ? .orderedAscending : (y < x ? .orderedDescending : .orderedSame)
+        }
+        switch key {
+        case .name:
+            return { $0.name.localizedStandardCompare($1.name) }
+        case .dateModified:
+            return { threeWay($0.modified, $1.modified) }
+        case .size:
+            return { threeWay($0.size, $1.size) }
+        case .kind:
+            return {
+                let ka = $0.contentType?.localizedDescription ?? $0.ext
+                let kb = $1.contentType?.localizedDescription ?? $1.ext
+                return ka.localizedStandardCompare(kb)
+            }
         }
     }
 }

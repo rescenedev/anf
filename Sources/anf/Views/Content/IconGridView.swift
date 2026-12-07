@@ -186,14 +186,15 @@ struct IconGridView: NSViewRepresentable {
         /// Drive the label backdrop from the model — `isSelected` is unreliable with
         /// our custom item views, so we paint selection ourselves.
         func refreshSelectionHighlight(in cv: NSCollectionView) {
+            // Live cells only. This runs on every updateNSView (i.e. per
+            // keystroke); walking every index path asked the collection view
+            // for 26k items just to get nil back for all but the ~50 it has
+            // instantiated. Cells made later get their highlight in
+            // itemForRepresentedObjectAt.
             let selected = model.selection
-            for section in 0..<cv.numberOfSections {
-                for item in 0..<cv.numberOfItems(inSection: section) {
-                    let ip = IndexPath(item: item, section: section)
-                    guard let cell = cv.item(at: ip) as? IconItem,
-                          let file = itemAt(ip) else { continue }
-                    cell.setHighlighted(selected.contains(file.id))
-                }
+            for case let cell as IconItem in cv.visibleItems() {
+                guard let ip = cv.indexPath(for: cell), let file = itemAt(ip) else { continue }
+                cell.setHighlighted(selected.contains(file.id))
             }
         }
 
@@ -228,7 +229,10 @@ struct IconGridView: NSViewRepresentable {
             if isDragging {
                 // Never reload mid-drag — a reloadData rebuilds the items and
                 // cancels the drag session. The pending itemsVersion is picked up
-                // by the next sync once the drag ends (#76).
+                // by the next sync once the drag ends (#76) — which `isDragging`'s
+                // didSet schedules, since nothing else guarantees a SwiftUI
+                // update arrives after the drop.
+                syncSkippedForDrag = true
             } else if syncState.itemsChanged(version: model.itemsVersion) {
                 cv.reloadData()
                 applySelection(cv, force: true, scroll: false)
@@ -480,7 +484,19 @@ struct IconGridView: NSViewRepresentable {
         /// True between drag-session begin/end. `sync()` skips its `reloadData`
         /// while set, so a folder change that lands mid-drag can't rebuild the
         /// grid and cancel the drag (#76).
-        private(set) var isDragging = false
+        private(set) var isDragging = false {
+            didSet {
+                guard oldValue, !isDragging, syncSkippedForDrag else { return }
+                syncSkippedForDrag = false
+                // Replay the reload the drag suppressed. Without this the grid
+                // kept showing the pre-drag listing (e.g. the files just moved
+                // out) until some unrelated model change re-ran updateNSView.
+                // Async: don't rebuild the grid inside AppKit's drag-end callback.
+                DispatchQueue.main.async { [weak self] in self?.sync() }
+            }
+        }
+        /// A sync() arrived mid-drag and its reload was skipped.
+        private var syncSkippedForDrag = false
 
         func collectionView(_ collectionView: NSCollectionView,
                             draggingSession session: NSDraggingSession,
@@ -679,6 +695,7 @@ final class IconItem: NSCollectionViewItem, NSTextFieldDelegate {
     private var iconW: NSLayoutConstraint?
     private var iconH: NSLayoutConstraint?
     private var currentID: FileItem.ID?
+    private var thumbTask: Task<Void, Never>?
     private var currentURL: URL?
     private var renameCommit: ((String) -> Void)?
     private var renameCancel: (() -> Void)?
@@ -745,9 +762,13 @@ final class IconItem: NSCollectionViewItem, NSTextFieldDelegate {
         let cachedThumb = ThumbnailProvider.shared.cached(for: item, side: iconSide * 2)
         icon.image = cachedThumb ?? IconProvider.shared.icon(for: item)
 
+        // A reused cell must withdraw the previous file's request, or a fast
+        // scroll leaves thousands of thumbnails queued for cells long gone.
+        thumbTask?.cancel()
+        thumbTask = nil
         if item.supportsThumbnail, cachedThumb == nil {
             let id = item.id
-            Task { [weak self] in
+            thumbTask = Task { [weak self] in
                 guard let thumb = await ThumbnailProvider.shared.thumbnail(for: item, side: iconSide * 2),
                       let self, self.currentID == id else { return }
                 self.icon.image = thumb
@@ -787,6 +808,8 @@ final class IconItem: NSCollectionViewItem, NSTextFieldDelegate {
 
     override func prepareForReuse() {
         super.prepareForReuse()
+        thumbTask?.cancel()
+        thumbTask = nil
         currentID = nil
         currentURL = nil
         highlighted = false

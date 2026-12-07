@@ -56,22 +56,20 @@ enum ExternalTools {
 
     private static func queryLoginShellPath() -> [String] {
         let shell = ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: shell)
-        process.arguments = ["-lc", "printf %s \"$PATH\""]
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = Pipe()
-        do { try process.run() } catch { return [] }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        guard let s = String(data: data, encoding: .utf8) else { return [] }
+        // Bounded: dotfiles that wait on input or a dead mount would otherwise
+        // park this background thread for the life of the app.
+        let result = ProcessRunner.run(shell, ["-lc", "printf %s \"$PATH\""],
+                                       maxBytes: 1 << 20, timeout: 15)
+        guard result.succeeded, let s = String(data: result.stdout, encoding: .utf8) else { return [] }
         return s.trimmingCharacters(in: .whitespacesAndNewlines)
             .split(separator: ":").map(String.init)
     }
 
-    /// Absolute path of an executable, or nil if not installed.
-    static func path(_ name: String) -> String? {
+    /// Absolute path of an executable, or nil if not installed. Cached (see
+    /// `ToolPathCache`): this is asked on the main thread on every activity.
+    static func path(_ name: String) -> String? { pathCache.path(name) }
+
+    private static let pathCache = ToolPathCache { name in
         for dir in searchDirs {
             let p = dir + "/" + name
             if FileManager.default.isExecutableFile(atPath: p) { return p }
@@ -81,56 +79,37 @@ enum ExternalTools {
 
     static func available(_ name: String) -> Bool { path(name) != nil }
 
-    /// Run `exe args…`, returning stdout split into lines (capped). Reads stdout
-    /// fully before waiting to avoid pipe-buffer deadlock on large output.
+    /// Run `exe args…`, returning stdout split into non-empty lines (capped).
+    /// The tool is killed — process group and all — when it outruns `timeout`,
+    /// when `cancel` is set, or once it has produced `maxLines` lines or
+    /// `maxBytes` bytes; whatever it wrote until then is returned, so a slow scan
+    /// never hangs the caller and a chatty one can't balloon memory.
+    ///
+    /// Blocks the calling thread: call it from a GCD queue or `BlockingWork.run`,
+    /// not from a `Task.detached` body (that parks a cooperative-pool thread).
+    /// Use `exec` when the exit status or the reason it stopped matters.
     @discardableResult
     static func run(_ exe: String, _ args: [String],
                     cwd: URL? = nil, stdin: String? = nil, env: [String: String]? = nil,
-                    maxLines: Int = 500, timeout: TimeInterval? = nil) -> [String] {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: exe)
-        process.arguments = args
-        if let cwd { process.currentDirectoryURL = cwd }
-        if let env {
-            // Merge onto the inherited environment (keep PATH etc.); caller's keys win.
-            process.environment = ProcessInfo.processInfo.environment.merging(env) { _, new in new }
-        }
+                    maxLines: Int = 500, timeout: TimeInterval? = nil,
+                    maxBytes: Int = ProcessRunner.defaultMaxBytes,
+                    cancel: CancelFlag? = nil) -> [String] {
+        exec(exe, args, cwd: cwd, stdin: stdin, env: env, maxLines: maxLines,
+             maxBytes: maxBytes, timeout: timeout, cancel: cancel).lines(max: maxLines)
+    }
 
-        let outPipe = Pipe()
-        process.standardOutput = outPipe
-        // Redirect stderr to /dev/null rather than a Pipe. An unread Pipe fills at
-        // ~64 KB and then blocks the child on its stderr write, causing waitUntilExit
-        // to hang indefinitely when a tool emits a large error message (ET-001).
-        process.standardError = FileHandle.nullDevice
-
-        if let stdin {
-            let inPipe = Pipe()
-            process.standardInput = inPipe
-            do { try process.run() } catch { return [] }
-            if let data = stdin.data(using: .utf8) {
-                inPipe.fileHandleForWriting.write(data)
-            }
-            try? inPipe.fileHandleForWriting.close()
-        } else {
-            do { try process.run() } catch { return [] }
-        }
-
-        // Kill the process if it outruns the timeout — return whatever it produced
-        // so a slow scan never hangs the palette. terminate() on an exited process
-        // is a harmless no-op.
-        if let timeout {
-            DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { [process] in
-                if process.isRunning { process.terminate() }
-            }
-        }
-
-        let data = outPipe.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        // Lossy UTF-8 decode: tools that emit some binary bytes (e.g. `unzip -p`
-        // over a whole archive) must not nuke the entire output to nil — invalid
-        // bytes become U+FFFD and valid text is preserved.
-        let s = String(decoding: data, as: UTF8.self)
-        return s.split(separator: "\n", omittingEmptySubsequences: true)
-            .prefix(maxLines).map(String.init)
+    /// Like `run`, but returns the raw stdout bytes together with the exit status
+    /// and why the run ended — for callers that must tell "empty output" from
+    /// "timed out" or "failed" (vault status, SFTP transfers, zip entry reads).
+    /// `discardOutput` is for runs wanted only for their exit status: stdout is
+    /// drained and dropped, so the caps never apply.
+    static func exec(_ exe: String, _ args: [String],
+                     cwd: URL? = nil, stdin: String? = nil, env: [String: String]? = nil,
+                     maxLines: Int? = nil, maxBytes: Int = ProcessRunner.defaultMaxBytes,
+                     discardOutput: Bool = false,
+                     timeout: TimeInterval? = nil, cancel: CancelFlag? = nil) -> ProcessResult {
+        ProcessRunner.run(exe, args, cwd: cwd, stdin: stdin, env: env, maxLines: maxLines,
+                          maxBytes: maxBytes, discardOutput: discardOutput,
+                          timeout: timeout, cancel: cancel)
     }
 }

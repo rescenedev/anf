@@ -29,17 +29,12 @@ final class HwpxStructure: NSObject, XMLParserDelegate {
 
     /// Contents/section0.xml, section1.xml… in document order.
     static func sectionEntries(of url: URL) -> [String] {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
-        p.arguments = ["-Z1", url.path]
-        let out = Pipe()
-        p.standardOutput = out
-        p.standardError = FileHandle.nullDevice
-        do { try p.run() } catch { return [] }
-        let data = out.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
-        return String(decoding: data, as: UTF8.self)
-            .split(separator: "\n").map(String.init)
+        // Bounded like DocxStructure.unzipEntry: an archive with millions of
+        // entries (or one on a stalled volume) must not pin memory or a thread.
+        let result = ExternalTools.exec("/usr/bin/unzip", ["-Z1", "--", url.path],
+                                        maxBytes: 8 << 20, timeout: DocxStructure.unzipTimeout)
+        guard result.end == .exited else { return [] }
+        return result.lines()
             .filter { $0.hasPrefix("Contents/section") && $0.hasSuffix(".xml") }
             .sorted { a, b in
                 let na = Int(a.dropFirst("Contents/section".count).dropLast(".xml".count)) ?? 0

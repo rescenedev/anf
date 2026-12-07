@@ -25,10 +25,16 @@ cp Resources/Info.plist "$APP/Contents/Info.plist"
 # the app: without it 1.0.0 crashed on every non-dev machine the moment the
 # terminal opened (or at launch on non-ko/en locales).
 cp -R "$(swift build -c "$CONFIG" --show-bin-path)/anf_anf.bundle" "$RES_DIR/"
-[ -f "$RES_DIR/anf_anf.bundle/xterm/terminal.html" ] || {
-    echo "✗ resource bundle missing from $APP (xterm/terminal.html not found)" >&2
-    exit 1
-}
+# Check BOTH payloads (the terminal page and the l10n tables), in either bundle
+# layout: Command Line Tools emit a flat bundle, the Xcode toolchain a deep one
+# (Contents/Resources/) — Bundle(url:) resolves resources in both at runtime.
+for res in xterm/terminal.html l10n/template.strings; do
+    [ -f "$RES_DIR/anf_anf.bundle/$res" ] \
+        || [ -f "$RES_DIR/anf_anf.bundle/Contents/Resources/$res" ] || {
+        echo "✗ resource bundle incomplete in $APP ($res not found)" >&2
+        exit 1
+    }
+done
 
 # Signing preference, best → worst:
 #   1. Developer ID Application — hardened runtime + secure timestamp, the form

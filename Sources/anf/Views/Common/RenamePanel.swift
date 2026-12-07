@@ -97,51 +97,48 @@ private final class RenameState: ObservableObject {
         }
     }
 
-    /// Apply every enabled, ready row — collision-safe — then reload.
+    /// True while a batch is being applied — a second click would re-submit
+    /// rows whose files are already mid-rename.
+    @Published var applying = false
+
+    /// Apply every enabled, ready row — collision-safe — then reload. The
+    /// renames run off the main thread as one batch (FileOperations.renameBatch):
+    /// one undo record (RN-001), one alert for every failure, and every name
+    /// through the shared validator — the proposal field is free text, and a
+    /// "/" or ".." in it used to move the file to another folder.
     func apply() {
-        var changed = false
-        var renamed: [(from: URL, to: URL)] = []   // one coalesced undo for the batch (RN-001)
+        guard !applying else { return }
+        var picked: [Int] = []                               // row index per request
+        var requests: [FileOperations.RenameRequest] = []
         for i in rows.indices where rows[i].enabled && rows[i].phase == .ready {
             let row = rows[i]
-            let dir = row.url.deletingLastPathComponent()
             let wanted = row.proposed.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !wanted.isEmpty, wanted != row.original else { rows[i].phase = .none; continue }
-            let finalName = Self.uniqueName(in: dir, fileName: wanted, excluding: row.url)
-            // If the file vanished mid-flight both factories return nil — skip it as
-            // failed instead of force-unwrapping into a crash (G-006).
-            if let item = FileItem(url: row.url) ?? FileItem(fastURL: row.url),
-               let dest = FileOperations.rename(item, to: finalName, recordUndo: false) {
-                rows[i].phase = .done
-                changed = true
-                renamed.append((from: row.url, to: dest))
-            } else {
-                rows[i].phase = .failed
-            }
+            picked.append(i)
+            requests.append(.init(url: row.url, newName: wanted))
         }
-        // One undo record for the whole batch, not one per file (RN-001).
-        if !renamed.isEmpty { FileUndo.shared.record(.move(renamed)) }
+        guard !requests.isEmpty else { finishApply(changed: false); return }
+        applying = true
+        FileOperations.renameBatch(requests, avoidCollisions: true) { [weak self] outcomes in
+            guard let self else { return }
+            self.applying = false
+            var changed = false
+            for (i, outcome) in zip(picked, outcomes) where self.rows.indices.contains(i) {
+                switch outcome {
+                case .renamed:   self.rows[i].phase = .done; changed = true
+                // A file that vanished mid-flight fails here like any other (G-006).
+                case .failed:    self.rows[i].phase = .failed
+                case .unchanged: break      // cancel never reached it — still ready
+                }
+            }
+            self.finishApply(changed: changed)
+        }
+    }
+
+    private func finishApply(changed: Bool) {
         if changed { onDone() }
         // Close once nothing actionable remains.
         if !rows.contains(where: { $0.enabled && $0.phase == .ready }) { close() }
-    }
-
-    /// A non-colliding name in `dir` (appends " 2", " 3"…), ignoring the source.
-    static func uniqueName(in dir: URL, fileName: String, excluding source: URL) -> String {
-        let fm = FileManager.default
-        let ns = fileName as NSString
-        let ext = ns.pathExtension
-        let base = ns.deletingPathExtension
-        func make(_ n: Int) -> String {
-            let stem = n == 0 ? base : "\(base) \(n)"
-            return ext.isEmpty ? stem : "\(stem).\(ext)"
-        }
-        var n = 0
-        while true {
-            let candidate = make(n)
-            let dest = dir.appendingPathComponent(candidate)
-            if !fm.fileExists(atPath: dest.path) || dest == source { return candidate }
-            n += 1
-        }
     }
 }
 
@@ -178,7 +175,7 @@ private struct RenamePanelView: View {
                 Button(L("Rename", "이름 바꾸기")) { state.apply() }
                     .controlSize(.large)
                     .keyboardShortcut(.defaultAction)
-                    .disabled(state.readyCount == 0)
+                    .disabled(state.readyCount == 0 || state.applying)
             }
             .padding(16)
         }

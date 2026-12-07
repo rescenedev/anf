@@ -8,9 +8,9 @@ final class ImageLabelCache: @unchecked Sendable {
 
     private let cond = NSCondition()
     private var map: [String: (mtime: Date, labels: [String])] = [:]
-    private var lru: [String] = []
     private var inFlight: Set<String> = []
-    private let cap = 2048   // labels are tiny
+    // Labels are tiny; the byte bound is a backstop, the count does the work.
+    private var lru = CostBoundedLRU(maxCount: 2048, maxCost: 4 * 1024 * 1024)
 
     func labels(for url: URL) -> [String] {
         let path = url.path
@@ -26,7 +26,7 @@ final class ImageLabelCache: @unchecked Sendable {
         let mtime = (try? FileManager.default.attributesOfItem(atPath: path))?[.modificationDate]
             as? Date ?? .distantPast
         if let hit = map[path], hit.mtime == mtime {
-            lru.removeAll { $0 == path }; lru.append(path)
+            lru.touch(path)
             let labels = hit.labels
             cond.unlock()
             return labels
@@ -44,8 +44,8 @@ final class ImageLabelCache: @unchecked Sendable {
         let storedMtime = (try? FileManager.default.attributesOfItem(atPath: path))?[.modificationDate]
             as? Date ?? mtime
         map[path] = (storedMtime, computed)
-        lru.removeAll { $0 == path }; lru.append(path)
-        while lru.count > cap { map.removeValue(forKey: lru.removeFirst()) }
+        let cost = computed.reduce(0) { $0 + $1.utf8.count }
+        for evicted in lru.insert(path, cost: cost) { map.removeValue(forKey: evicted) }
         inFlight.remove(path)
         cond.broadcast()
         cond.unlock()

@@ -27,9 +27,17 @@ enum AISecret {
         #if DEBUG
         if case let .some(v) = testOverride { return v }
         #endif
-        lock.lock(); defer { lock.unlock() }
-        if case let .some(v) = cache { return v }
+        lock.lock()
+        if case let .some(v) = cache { lock.unlock(); return v }
+        lock.unlock()
+        // The keychain round-trip (IPC to securityd) runs WITHOUT our lock:
+        // holding it made the main thread's menu validation wait behind a
+        // background task's first read. Two racing first reads both hit the
+        // keychain, which is harmless.
         let v = Keychain.get(account)
+        lock.lock(); defer { lock.unlock() }
+        // A setKey() that finished meanwhile is newer than what we just read.
+        if case let .some(fresher) = cache { return fresher }
         cache = .some(v)
         return v
     }

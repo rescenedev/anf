@@ -27,12 +27,18 @@ final class QLPreviewWrapper: NSView {
     override func layout() {
         super.layout()
         preview.frame = bounds
-        guard currentURL != nil, bounds.width > 1,
+        // `closed`: SwiftUI can lay a dismantled view out once more after
+        // tearDown() — refreshing a closed QLPreviewView re-opens its remote
+        // render connection (the leak tearDown exists to prevent).
+        guard !closed, currentURL != nil, bounds.width > 1,
               abs(bounds.width - lastFitWidth) > 0.5 else { return }
         lastFitWidth = bounds.width
         // Debounced: a divider drag fires layout per frame; refresh once settled.
         refreshWork?.cancel()
-        let work = DispatchWorkItem { [weak self] in self?.preview.refreshPreviewItem() }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !self.closed else { return }
+            self.preview.refreshPreviewItem()
+        }
         refreshWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: work)
     }

@@ -39,7 +39,7 @@ func runTransferTests() {
                     "nested content survives the child-by-child copy")
 
             // Undo removes the single top-level destination, not 41 leftovers.
-            T.expect(FileUndo.shared.undo(), "undo reports success")
+            T.expect(undoAndSettle(), "undo reports success")
             T.expect(!fm.fileExists(atPath: copied.path), "undo removed the copied folder root")
             T.expect(fm.fileExists(atPath: src.path), "source untouched by undo")
         }

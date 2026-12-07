@@ -113,14 +113,18 @@ struct MarkdownPreview: View {
         }
         .task(id: url) {
             let cap = byteCap
-            let loaded = await Task.detached(priority: .userInitiated) { () -> ([MDBlock], Bool) in
-                guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else {
-                    return ([], false)
+            let target = url
+            // Bounded read + parse on the preview queue (see PreviewWork);
+            // nil = the selection moved on before this file's turn.
+            let result = await PreviewWork.run { cancel -> Handoff<([MDBlock], Bool)> in
+                guard let read = BoundedFileRead.read(target, cap: cap, isCancelled: { cancel.isSet }) else {
+                    return Handoff(([], false))
                 }
-                let slice = data.prefix(cap)
-                let text = TextDecoding.string(from: slice)
-                return (MarkdownBlocks.parse(text), data.count > cap)
-            }.value
+                let text = TextDecoding.string(from: read.data)
+                if cancel.isSet { return Handoff(([], false)) }
+                return Handoff((MarkdownBlocks.parse(text), read.truncated))
+            }
+            guard let loaded = result?.value, !Task.isCancelled else { return }
             blocks = loaded.0
             truncated = loaded.1
         }

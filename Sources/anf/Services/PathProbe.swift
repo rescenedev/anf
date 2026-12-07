@@ -13,11 +13,7 @@ enum PathProbe {
     /// A stale mount that never answers is reported unreachable (`false`) rather
     /// than hanging the caller.
     static func isDirectory(_ path: String, timeout: TimeInterval = 1.5) -> Bool {
-        run(timeout: timeout) {
-            var isDir: ObjCBool = false
-            return FileManager.default.fileExists(atPath: path, isDirectory: &isDir)
-                && isDir.boolValue
-        } ?? false
+        run(timeout: timeout, key: Self.statKey(path)) { Self.statIsDirectory(path) } ?? false
     }
 
     /// True only if `path` can actually be OPENED as a directory within `timeout`.
@@ -25,7 +21,7 @@ enum PathProbe {
     /// disconnected mount's *root*), `opendir` contacts the server — so this is the
     /// reliable "is the volume actually reachable" test, even at the mount root.
     static func canListDirectory(_ path: String, timeout: TimeInterval = 1.5) -> Bool {
-        run(timeout: timeout) {
+        run(timeout: timeout, key: "opendir:" + path) {
             guard let dir = opendir(path) else { return false }
             closedir(dir)
             return true
@@ -41,44 +37,88 @@ enum PathProbe {
     static func existingDirectories(_ paths: [String], timeout: TimeInterval = 1.5) -> Set<String> {
         let unique = Set(paths)
         guard !unique.isEmpty else { return [] }
-        let box = SetBox()
-        let group = DispatchGroup()
-        let q = DispatchQueue.global(qos: .userInitiated)
-        for path in unique {
-            group.enter()
-            q.async {
-                var isDir: ObjCBool = false
-                if FileManager.default.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue {
-                    box.insert(path)
-                }
-                group.leave()
-            }
+        // Start (or join) every probe first, THEN wait — one shared deadline.
+        let probes = unique.map { path in
+            (path, probe(key: Self.statKey(path)) { Self.statIsDirectory(path) })
         }
-        // Abandon any still-blocked (dead-mount) probes after the window, like run().
-        _ = group.wait(timeout: .now() + timeout)
-        return box.snapshot()
+        let deadline = Date().addingTimeInterval(timeout)
+        return Set(probes.compactMap { path, probe in
+            probe.wait(until: deadline) == true ? path : nil
+        })
     }
 
-    private final class SetBox: @unchecked Sendable {
-        private let lock = NSLock()
-        private var set = Set<String>()
-        func insert(_ s: String) { lock.lock(); set.insert(s); lock.unlock() }
-        func snapshot() -> Set<String> { lock.lock(); defer { lock.unlock() }; return set }
+    private static func statKey(_ path: String) -> String { "stat:" + path }
+
+    private static func statIsDirectory(_ path: String) -> Bool {
+        var isDir: ObjCBool = false
+        return FileManager.default.fileExists(atPath: path, isDirectory: &isDir) && isDir.boolValue
     }
 
     /// Run `work` on a background queue, returning its result, or `nil` if it
     /// didn't finish within `timeout`. On timeout the worker thread is abandoned
     /// (not cancelled) — it unblocks on its own when the mount finally times out,
     /// which is far cheaper than a frozen UI.
-    static func run<T: Sendable>(timeout: TimeInterval, _ work: @escaping @Sendable () -> T) -> T? {
-        let box = Box<T>()
-        let sem = DispatchSemaphore(value: 0)
-        DispatchQueue.global(qos: .userInitiated).async {
-            box.value = work()
-            sem.signal()
-        }
-        return sem.wait(timeout: .now() + timeout) == .success ? box.value : nil
+    ///
+    /// `key` names what is being probed. While a probe for a key is still
+    /// outstanding, later callers WAIT ON THAT ONE instead of starting another:
+    /// without it every stall retry abandoned one more thread in `opendir` on a
+    /// permanently dead mount (one per backoff tick), until GCD's thread limit
+    /// was reached and every queue in the app stalled. With it a dead path costs
+    /// exactly one parked thread, however often it is asked about. Callers
+    /// sharing a key must run equivalent work returning the same type.
+    static func run<T: Sendable>(timeout: TimeInterval, key: String? = nil,
+                                 _ work: @escaping @Sendable () -> T) -> T? {
+        probe(key: key, work).wait(until: Date().addingTimeInterval(timeout))
     }
 
-    private final class Box<T>: @unchecked Sendable { var value: T? }
+    /// Number of probes still running — for tests and diagnostics.
+    static var outstandingProbeCount: Int {
+        registryLock.lock(); defer { registryLock.unlock() }
+        return registry.count
+    }
+
+    private static let registryLock = NSLock()
+    nonisolated(unsafe) private static var registry: [String: AnyObject] = [:]
+
+    /// The outstanding probe for `key`, or a newly started one.
+    private static func probe<T: Sendable>(key: String?, _ work: @escaping @Sendable () -> T) -> Probe<T> {
+        registryLock.lock()
+        if let key, let running = registry[key] as? Probe<T> {
+            registryLock.unlock()
+            return running
+        }
+        let fresh = Probe<T>()
+        if let key { registry[key] = fresh }
+        registryLock.unlock()
+        DispatchQueue.global(qos: .userInitiated).async {
+            let value = work()
+            // Unregister BEFORE publishing: a caller arriving after the answer
+            // exists must start a fresh probe, not read a stale one.
+            if let key {
+                registryLock.lock()
+                if registry[key] === fresh { registry[key] = nil }
+                registryLock.unlock()
+            }
+            fresh.finish(value)
+        }
+        return fresh
+    }
+
+    /// One in-flight probe; any number of callers may wait on it.
+    private final class Probe<T>: @unchecked Sendable {
+        private let condition = NSCondition()
+        private var value: T?
+
+        func finish(_ result: T) {
+            condition.lock(); value = result; condition.broadcast(); condition.unlock()
+        }
+
+        func wait(until deadline: Date) -> T? {
+            condition.lock(); defer { condition.unlock() }
+            while value == nil {
+                if !condition.wait(until: deadline) { break }
+            }
+            return value
+        }
+    }
 }

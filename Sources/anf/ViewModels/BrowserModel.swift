@@ -16,10 +16,22 @@ final class BrowserModel: Identifiable {
 
     // Contents
     private(set) var allItems: [FileItem] = []
-    private(set) var isLoading = false
+    /// The local folder `allItems` was read from (nil for remote/virtual
+    /// listings). `currentURL` moves the moment navigation starts; this only
+    /// moves when a listing lands — the stall path needs to tell them apart.
+    @ObservationIgnored private var listedURL: URL?
+    private(set) var isLoading = false {
+        // A load just finished — the moment a watcher event that arrived
+        // during it (and was refused) can finally run.
+        didSet { if oldValue, !isLoading { flushPendingRefreshSoon() } }
+    }
     /// The current folder exists but isn't readable (TCC / POSIX permissions) —
     /// shown instead of a misleading "empty folder".
     private(set) var accessDenied = false
+    /// The current folder no longer exists (deleted/renamed underneath the tab,
+    /// on a volume that is otherwise fine). Distinct from `accessDenied`, which
+    /// used to be raised for this too and told the user to go fix permissions.
+    private(set) var folderMissing = false
     /// The folder's volume became unreachable mid-session (network mount blipped:
     /// NAS sleep, wifi drop, VPN reconnect). We hold the last listing and auto-retry
     /// instead of blanking + showing a misleading permission error — that flicker is
@@ -49,14 +61,25 @@ final class BrowserModel: Identifiable {
     /// Fed by the watcher's off-main locality probe; read by Workspace.save so
     /// network tabs survive a restore while their share is still unmounted (#101).
     @ObservationIgnored private(set) var isOnNetworkVolume = false
+    /// A folder this tab was RESTORED knowing to be on a network volume. While
+    /// its share isn't mounted the filesystem can't confirm that (the path just
+    /// doesn't exist), so the saved answer stands until the volume gives one.
+    @ObservationIgnored private var networkHintPath: String?
 
     /// Folders the user expanded inline in list mode. Their children are spliced
     /// into `items` indented, so selection/keyboard/sort all work unchanged.
     @ObservationIgnored private var expanded: Set<URL> = []
     /// Lazily-loaded raw children per expanded folder (sorted per-level on use).
+    /// A reload keeps these on screen and replaces each one when its fresh read
+    /// lands — see `refreshExpandedChildren`.
     @ObservationIgnored private var childCache: [URL: [FileItem]] = [:]
     @ObservationIgnored private var childSortedCache: [URL: [FileItem]] = [:]
-    @ObservationIgnored private var loadingChildren: Set<URL> = []
+    /// The read currently in flight per folder, by sequence number: a completion
+    /// applies only if it is still the newest read asked for, so a reload can
+    /// supersede a read that began before the change it is reloading for, and a
+    /// navigation (which empties this) abandons them all.
+    @ObservationIgnored private var loadingChildren: [URL: Int] = [:]
+    @ObservationIgnored private var childLoadSeq = 0
     /// The sorted top level (without tree splicing) — cached so expand/collapse
     /// re-flattens WITHOUT re-sorting the whole listing each time.
     @ObservationIgnored private var sortedTop: [FileItem] = []
@@ -133,8 +156,14 @@ final class BrowserModel: Identifiable {
             expanded.insert(item.url)
             if childCache[item.url] == nil { loadChildren(item.url) }
         }
-        _ = collapsing
         reflattenTree()
+        // ONLY a collapse re-homes the selection. This used to run on every
+        // re-flatten, including the ones a reload causes while it re-reads the
+        // expanded folders: a file selected two levels deep was briefly absent,
+        // got "repaired" onto its parent FOLDER, and the next ⌘⌫ / Enter then
+        // hit the folder. A row that is gone for any other reason (deleted by
+        // another app) just drops out of `selectedItems`, as at top level.
+        if collapsing { repairOrphanedSelection() }
     }
 
     /// → in list mode: open the selected folder if it's collapsed, otherwise step
@@ -168,9 +197,32 @@ final class BrowserModel: Identifiable {
     /// Rebuild `items` from the cached sorted top + expansions, without sorting.
     private func reflattenTree() {
         if sortedTop.isEmpty { recomputeItems(); return }
-        let treeOn = viewMode == .list && !expanded.isEmpty && groupKey == .none
         publishItems(base: sortedTop, treeOn: treeOn)
-        repairOrphanedSelection()
+    }
+
+    /// Whether `items` currently carries spliced-in children. Grouping
+    /// (Arrange-by) and the disclosure tree are mutually exclusive.
+    private var treeOn: Bool { viewMode == .list && !expanded.isEmpty && groupKey == .none }
+
+    /// A different folder starts collapsed, and nothing still being read for the
+    /// old one may land in it.
+    private func resetTree() {
+        expanded.removeAll()
+        childCache.removeAll()
+        childSortedCache.removeAll()
+        loadingChildren.removeAll()
+        rowDepth.removeAll()
+    }
+
+    /// Reload support for the inline tree. Expanded folders KEEP their current
+    /// children on screen while each is re-read behind them (they used to be
+    /// dropped up front, so every watcher event or paste made the nested rows
+    /// vanish and trickle back one folder at a time — taking any selection
+    /// inside them along). Collapsed folders' caches are simply forgotten.
+    private func refreshExpandedChildren() {
+        childCache = childCache.filter { expanded.contains($0.key) }
+        childSortedCache = childSortedCache.filter { expanded.contains($0.key) }
+        for url in childCache.keys { loadChildren(url, refresh: true) }
     }
 
     /// If a collapse hid the selected row(s), land the selection on the nearest
@@ -208,16 +260,28 @@ final class BrowserModel: Identifiable {
         toggleExpand(item)
     }
 
-    private func loadChildren(_ url: URL) {
-        guard !loadingChildren.contains(url) else { return }
-        loadingChildren.insert(url)
+    /// Read `url`'s children and splice them in. `refresh` starts a new read even
+    /// if one is already in flight — that one began before whatever prompted the
+    /// reload, so its answer may already be out of date.
+    private func loadChildren(_ url: URL, refresh: Bool = false) {
+        guard refresh || loadingChildren[url] == nil else { return }
+        childLoadSeq += 1
+        let seq = childLoadSeq
+        loadingChildren[url] = seq
         let hidden = showHidden
         Task { [weak self] in
             guard let self else { return }
-            let kids = await fs.contentsFast(of: url, showHidden: hidden)
+            let listing = await self.fs.listFast(of: url, showHidden: hidden)
+            // Superseded by a newer read of this folder, or the tree was reset.
+            guard self.loadingChildren[url] == seq else { return }
+            self.loadingChildren[url] = nil
+            let known = self.childCache[url]
+            // A read that failed (volume blipped) keeps the rows we have; with
+            // nothing to keep it records "no children" so → doesn't wait forever.
+            let kids = listing.complete ? listing.items : (known ?? [])
+            guard kids != known else { return }   // nothing changed → no repaint
             self.childCache[url] = kids
             self.childSortedCache[url] = nil
-            self.loadingChildren.remove(url)
             if self.expanded.contains(url) { self.reflattenTree() }
         }
     }
@@ -342,8 +406,23 @@ final class BrowserModel: Identifiable {
 
     private let fs = FileSystemService()
     private var loadToken = 0
-    /// Bumped on every `recomputeItems`; an async sort only commits if still current.
+    /// Bumped on every `recomputeItems` AND every `reload`; an async sort only
+    /// commits if still current. The reload bump matters: navigating away while
+    /// a big folder's sort is in flight used to let that sort land in the NEXT
+    /// folder (its rows under the new path, and "listing committed" satisfied
+    /// early so the first-row selection picked one of them).
     private var itemsToken = 0
+    /// The token of the async sort still running for the current listing, if
+    /// any — until it commits, the listing on screen isn't the loaded one yet.
+    @ObservationIgnored private var sortingToken: Int?
+    /// What the `…WhenLoaded` selection intents wait on. Bumped by every reload
+    /// except a background refresh of the same folder, which must not cancel a
+    /// pending "select the new folder / first row" (see `externalRefresh`).
+    @ObservationIgnored private var waitEpoch = 0
+    /// A watcher event arrived while a refresh had to be refused (load in
+    /// flight, inline rename open). The watcher has already moved its baseline,
+    /// so nothing would ever announce that change again — remember to refresh.
+    @ObservationIgnored private(set) var pendingExternalRefresh = false
 
     /// Live folder watcher (FSEvents on local volumes, polling on network mounts)
     /// so an open tab refreshes when another app changes the folder. `watchedURL`
@@ -351,8 +430,16 @@ final class BrowserModel: Identifiable {
     @ObservationIgnored private var watcher: DirectoryWatcher?
     @ObservationIgnored private var watchedURL: URL?
 
-    init(start: URL = FileManager.default.homeDirectoryForCurrentUser) {
+    /// `knownNetwork`: the tab is being restored from a session that recorded
+    /// it as living on a network volume. Carried so a save made before (or
+    /// without) the share answering doesn't re-record it as a local tab, which
+    /// the following launch would then drop as "folder doesn't exist" (#101).
+    init(start: URL = FileManager.default.homeDirectoryForCurrentUser, knownNetwork: Bool = false) {
         self.currentURL = start
+        if knownNetwork {
+            isOnNetworkVolume = true
+            networkHintPath = start.standardizedFileURL.path
+        }
         applyFolderViewMode()
         reload()
     }
@@ -389,6 +476,7 @@ final class BrowserModel: Identifiable {
     /// Small listings sort inline to avoid a one-frame flicker.
     private func recomputeItems() {
         itemsToken += 1
+        sortingToken = nil
         // Virtual listings (Recents, smart folders) keep their supplied order —
         // recency for Recents — so they bypass the sort/cache/tree pipeline.
         if isVirtual {
@@ -403,18 +491,24 @@ final class BrowserModel: Identifiable {
         let filter = filterText
         let order = sort
         let fs = self.fs
-        let cacheURL = isRemote ? nil : currentURL
+        // Key the cache by the folder these rows were READ from, not by
+        // `currentURL`: mid-navigation the two differ (the path has moved, the
+        // rows haven't), and a re-sort in that window filed the old folder's
+        // rows under the new folder's name. nil for remote listings.
+        let origin = listedURL
+        let cacheURL = origin
         let hidden = showHidden
         func cache(_ computed: [FileItem]) {
-            guard filter.isEmpty, let url = cacheURL else { return }
+            // A stall shows an EMPTY placeholder for a folder that was never
+            // read — cached, it fast-painted "empty folder" after the reconnect.
+            guard filter.isEmpty, !networkStalled, let url = cacheURL else { return }
             ListingCache.shared.put(url: url, hidden: hidden, sort: order,
                                     all: snapshot, sorted: computed)
         }
         // Splice expanded folders' children in (list mode only) AFTER caching the
         // flat sorted list — the cache stays the plain listing; the tree is view
         // state.
-        // Grouping (Arrange-by) and the disclosure tree are mutually exclusive.
-        let treeOn = viewMode == .list && !expanded.isEmpty && groupKey == .none
+        let treeOn = self.treeOn
         childSortedCache.removeAll(keepingCapacity: true)   // sort/filter may have changed
         if snapshot.count < 2_000 {
             let sorted = fs.filteredSorted(snapshot, filter: filter, by: order)
@@ -424,10 +518,16 @@ final class BrowserModel: Identifiable {
             return
         }
         let token = itemsToken
+        sortingToken = token
         Task.detached(priority: .userInitiated) {
             let computed = fs.filteredSorted(snapshot, filter: filter, by: order)
             await MainActor.run { [weak self] in
+                // Still the newest request AND still the same folder's rows —
+                // the token is the guard; the folder check is the belt for any
+                // path that might swap the listing without a recompute.
                 guard let self, self.itemsToken == token else { return }
+                self.sortingToken = nil
+                guard self.listedURL == origin else { return }
                 cache(computed)
                 self.sortedTop = computed
                 self.publishItems(base: computed, treeOn: treeOn)
@@ -457,6 +557,7 @@ final class BrowserModel: Identifiable {
         itemsVersion &+= 1
         selectedItemsCache = nil
         selectedBytesCache = nil
+        flushPendingRefreshSoon()   // a deferred sort committing ends the "busy" window too
     }
 
     var selectedItems: [FileItem] {
@@ -636,20 +737,22 @@ final class BrowserModel: Identifiable {
     private(set) var freeSpaceLabel: String = ""
 
     /// Recompute `freeSpaceLabel` for `currentURL` off the main thread, then publish
-    /// it back. Stale-mount-safe: the blocking `resourceValues` runs detached, so
-    /// it can hang harmlessly without freezing the UI. Called from `reload()`.
+    /// it back. Stale-mount-safe: the blocking `resourceValues` runs on the probe
+    /// lane (NOT a cooperative-pool thread, which a dead mount would pin for its
+    /// whole timeout), so it can hang without freezing the UI or starving other
+    /// panes' listings. Called from `reload()`.
     private func refreshFreeSpace() {
         guard currentURL.isFileURL else { freeSpaceLabel = ""; return }
         let url = currentURL
-        Task.detached(priority: .utility) {
-            let bytes = (try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
-                .volumeAvailableCapacityForImportantUsage
-            await MainActor.run { [weak self] in
-                guard let self, self.currentURL == url else { return }
-                self.freeSpaceLabel = bytes.map {
-                    L("\(Format.bytes($0)) available", "\(Format.bytes($0)) 사용 가능")
-                } ?? ""
+        Task { [weak self] in
+            let bytes = await BlockingIO.probe.run {
+                (try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
+                    .volumeAvailableCapacityForImportantUsage
             }
+            guard let self, self.currentURL == url else { return }
+            self.freeSpaceLabel = bytes.map {
+                L("\(Format.bytes($0)) available", "\(Format.bytes($0)) 사용 가능")
+            } ?? ""
         }
     }
 
@@ -669,7 +772,7 @@ final class BrowserModel: Identifiable {
             forward.removeAll()
         }
         currentURL = url
-        expanded.removeAll(); childCache.removeAll(); rowDepth.removeAll()  // fresh folder = collapsed
+        resetTree()                        // fresh folder = collapsed
         if url.isFileURL {                 // local-only bookkeeping
             RecentFolders.shared.record(url)
             FileIndex.shared.build(for: url)   // pre-index for instant ⌘K filename search
@@ -738,6 +841,7 @@ final class BrowserModel: Identifiable {
         let left = currentURL          // the folder we're leaving
         forward.append(currentURL)
         currentURL = prev
+        resetTree()
         applyFolderViewMode()
         reload()
         // Returning to an ancestor: land on the child we'd descended into, not the
@@ -749,6 +853,7 @@ final class BrowserModel: Identifiable {
         guard let next = forward.popLast() else { return }
         back.append(currentURL)
         currentURL = next
+        resetTree()
         applyFolderViewMode()
         reload()
         selectFirstWhenLoaded()
@@ -793,9 +898,12 @@ final class BrowserModel: Identifiable {
     /// the give-up left the user with NO selection: keyboard flow stranded
     /// until a click. Wait as long as the load is still CURRENT instead; a
     /// newer navigation cancels via the token.
+    /// The token is `waitEpoch`, not `loadToken`: a background refresh of the
+    /// SAME folder (a watcher event) re-reads the listing but leaves the intent
+    /// — "select the folder I just created" — as valid as it was.
     private func listingCommitted(after versionBefore: Int, token: Int) async -> Bool {
         for _ in 0..<1200 {   // 60s cap — a truly stalled mount is handled by the stall machinery
-            guard token == loadToken else { return false }
+            guard token == waitEpoch else { return false }
             if itemsVersion != versionBefore { return true }
             try? await Task.sleep(nanoseconds: 50_000_000)
         }
@@ -805,7 +913,7 @@ final class BrowserModel: Identifiable {
     /// After an async load lands, put the selection on the first row so keyboard
     /// navigation continues immediately (going up otherwise left nothing focused).
     private func selectFirstWhenLoaded() {
-        let token = loadToken
+        let token = waitEpoch
         // Wait for the NEW listing to commit (version bump), not merely for items
         // to be non-empty — the previous folder's items are still in place while
         // the load runs, and selecting one of those ids left an invisible
@@ -822,8 +930,11 @@ final class BrowserModel: Identifiable {
 
     /// (Re)attach the live folder watcher for `currentURL`. No-op if we're already
     /// watching this folder; stops the watcher for virtual/remote/non-file URLs.
-    /// The local-vs-network probe runs OFF the main thread (it can block on a
-    /// stalled mount), then the watcher is created back on the main actor.
+    /// The local-vs-network probe AND the watcher's start both run OFF the main
+    /// thread: the probe can block on a stalled mount, and a polling watcher
+    /// (chosen precisely for network volumes) takes a full listing as its
+    /// baseline before `start` returns — seconds on a 26k-entry SMB folder.
+    /// The started watcher is then handed to the main actor.
     private func startWatchingIfNeeded() {
         // Headless (unit tests / self-tests): don't spin up FSEvents/polling for
         // every transient model — tests drive externalRefresh() and the watcher
@@ -831,41 +942,93 @@ final class BrowserModel: Identifiable {
         guard NSApplication.shared.isRunning else { return }
         let url = currentURL
         guard url.isFileURL, !isVirtual, !isRemote else {
-            watcher?.stop(); watcher = nil; watchedURL = nil; return
+            watcher?.stop(); watcher = nil; watchedURL = nil
+            isOnNetworkVolume = false   // not a folder on any mounted volume
+            return
         }
         guard url != watchedURL else { return }   // already watching this folder
         watchedURL = url
         watcher?.stop(); watcher = nil
-        Task.detached(priority: .utility) {
-            let local = DirectoryWatcherFactory.isLocalVolume(url)
-            await MainActor.run { [weak self] in
-                guard let self, self.currentURL == url else { return }   // navigated away mid-probe
-                // Cached for persistence: save() must know "is this tab on a
-                // network volume" without a volume call (which blocks on a
-                // stalled mount). The watcher probe already paid for the answer.
-                self.isOnNetworkVolume = !local
-                // Two probes for the same folder can be in flight (navigate away
-                // and back before the first resolves); replacing the reference
-                // without stop() would leak the earlier FSEvents stream, which
-                // keeps firing refreshes forever.
-                self.watcher?.stop()
-                let w: DirectoryWatcher = local ? FSEventDirectoryWatcher() : PollingDirectoryWatcher()
-                w.start(url) { [weak self] in
-                    Task { @MainActor in self?.externalRefresh() }
-                }
-                self.watcher = w
+        let onChange: @Sendable () -> Void = { [weak self] in
+            Task { @MainActor in self?.externalRefresh() }
+        }
+        Task { [weak self] in
+            let (locality, started) = await BlockingIO.probe.run { () -> (VolumeLocality, DirectoryWatcher) in
+                let locality = DirectoryWatcherFactory.locality(of: url)
+                let w = DirectoryWatcherFactory.make(locality)
+                w.start(url, onChange: onChange)
+                return (locality, w)
             }
+            // Navigated away mid-probe (or the tab closed): the watcher we just
+            // started belongs to nobody — stop it or its stream fires forever.
+            guard let self, self.currentURL == url else { started.stop(); return }
+            // Cached for persistence: save() must know "is this tab on a
+            // network volume" without a volume call (which blocks on a
+            // stalled mount). The watcher probe already paid for the answer.
+            self.isOnNetworkVolume = Self.resolveNetwork(locality, hinted: self.isNetworkHinted(url))
+            if locality == .local || locality == .network { self.networkHintPath = nil }
+            // Two probes for the same folder can be in flight (navigate away
+            // and back before the first resolves); replacing the reference
+            // without stop() would leak the earlier FSEvents stream, which
+            // keeps firing refreshes forever.
+            self.watcher?.stop()
+            self.watcher = started
+        }
+    }
+
+    /// Whether `url` is the folder this tab was restored knowing to be network.
+    private func isNetworkHinted(_ url: URL) -> Bool {
+        networkHintPath != nil && networkHintPath == url.standardizedFileURL.path
+    }
+
+    /// Is this folder on a network volume? Only a volume that actually ANSWERED
+    /// may say so either way. A path that is missing or silent tells us nothing
+    /// about what used to be mounted there, so it keeps whatever was known —
+    /// an unknown must never downgrade a network tab to local (that is what got
+    /// not-yet-mounted shares persisted as local and then dropped, #101).
+    /// Pure so it's unit-testable without a real mount.
+    nonisolated static func resolveNetwork(_ locality: VolumeLocality, hinted: Bool) -> Bool {
+        switch locality {
+        case .network: return true
+        case .local: return false
+        case .missing, .unknown: return hinted
         }
     }
 
     /// A folder change made by ANOTHER app (or the watcher's poll) landed — re-read
     /// the listing WITHOUT touching the selection, so the current folder neither
     /// flickers nor steals pane focus (selection.didSet fires onActivity). Vanished
-    /// items drop out of `selectedItems` on their own. Skips while an inline rename
-    /// is open or a load/stall is in flight (#47).
+    /// items drop out of `selectedItems` on their own. DEFERS while an inline
+    /// rename is open or a load/sort/stall is in flight (#47): the watcher has
+    /// already consumed the event (its baseline moved before it called us), so
+    /// simply returning lost the change until the folder happened to change
+    /// again. It runs as soon as the blocking condition clears.
     func externalRefresh() {
-        guard editingItemID == nil, !isLoading, !networkStalled else { return }
-        reload(preserveSelection: true)
+        guard Self.canRefreshNow(editing: editingItemID != nil, loading: isLoading,
+                                 sorting: sortingToken != nil, stalled: networkStalled) else {
+            pendingExternalRefresh = true
+            return
+        }
+        // keepWaiters: this re-reads the same folder behind the user's back; a
+        // "select X once it's listed" still waiting is exactly as valid after.
+        reload(preserveSelection: true, keepWaiters: true)
+    }
+
+    /// Pure gate for `externalRefresh` — any of these means "not now, later".
+    nonisolated static func canRefreshNow(editing: Bool, loading: Bool, sorting: Bool, stalled: Bool) -> Bool {
+        !editing && !loading && !sorting && !stalled
+    }
+
+    /// Something that was blocking a refresh may have just cleared. Deferred to
+    /// the next main-actor turn: the callers are mid-way through committing a
+    /// listing (or ending a rename that is about to reload anyway), and
+    /// starting a reload from inside that would interleave with it.
+    private func flushPendingRefreshSoon() {
+        guard pendingExternalRefresh else { return }
+        Task { @MainActor [weak self] in
+            guard let self, self.pendingExternalRefresh else { return }
+            self.externalRefresh()   // re-checks the gate; `reload` clears the flag
+        }
     }
 
     /// After a delete commits, land the selection on the row now occupying the
@@ -873,7 +1036,7 @@ final class BrowserModel: Identifiable {
     /// is what Finder selects after ⌘⌫. Only fills an EMPTY selection, so undo /
     /// explicit reselection is never fought.
     private func selectNeighborWhenLoaded(near index: Int) {
-        let token = loadToken
+        let token = waitEpoch
         let versionBefore = itemsVersion
         Task { @MainActor in
             guard await listingCommitted(after: versionBefore, token: token) else { return }
@@ -887,7 +1050,7 @@ final class BrowserModel: Identifiable {
     /// After the new listing commits, select the item matching `child` (and scroll
     /// to it). Falls back to the first row if it isn't present.
     private func selectChildWhenLoaded(_ child: URL) {
-        let token = loadToken
+        let token = waitEpoch
         let versionBefore = itemsVersion
         let wanted = child.standardizedFileURL.path
         Task { @MainActor in
@@ -916,18 +1079,37 @@ final class BrowserModel: Identifiable {
         !reachable && !isLocal
     }
 
-    func reload(preserveSelection: Bool = false) {
+    /// A stall holds the on-screen listing only when that listing IS the stalled
+    /// folder's (a mount that blipped while you were in it). After navigating
+    /// into a stalled volume the rows still belong to the previous folder.
+    static func stallKeepsListing(listed: URL?, current: URL) -> Bool {
+        listed?.standardizedFileURL.path == current.standardizedFileURL.path
+    }
+
+    /// `keepWaiters: true` is for a background refresh of the folder already on
+    /// screen: pending `…WhenLoaded` selection intents stay armed (see `waitEpoch`).
+    func reload(preserveSelection: Bool = false, keepWaiters: Bool = false) {
         loadToken += 1
+        if !keepWaiters { waitEpoch += 1 }
+        // A sort still running was for the listing this load replaces. Without
+        // this, a big folder's sort outlived a navigation and committed its rows
+        // into the next folder.
+        itemsToken += 1
+        sortingToken = nil
+        pendingExternalRefresh = false   // this read is at least as new as the event
         let token = loadToken
         let url = currentURL
         let hidden = showHidden
         isLoading = true
         FileTags.clearColorCache()   // tags may have changed since last listing
-        childCache.removeAll()       // refetch expanded folders' children on reload
+        refreshExpandedChildren()    // re-read expanded folders behind their current rows
         let priorSelection = selection   // restored if this turns out to be a stall
         if !preserveSelection { selection.removeAll() }
         refreshFreeSpace()
         startWatchingIfNeeded()
+        // Both flags describe a LOCAL folder; left set, a remote/virtual listing
+        // that happens to be empty inherited the previous folder's verdict.
+        if isVirtual || isRemote { accessDenied = false; folderMissing = false }
         if isVirtual { reloadVirtual(token: token); return }
         if isRemote { reloadRemote(token: token); return }
         // Paint the last known listing instantly (no read, no sort) — the fresh
@@ -937,17 +1119,25 @@ final class BrowserModel: Identifiable {
         if filterText.isEmpty, groupKey == .none,
            let hit = ListingCache.shared.get(url: url, hidden: hidden, sort: sort) {
             allItems = hit.all
+            listedURL = url
             sortedTop = hit.sorted
             // Route through publishItems (not a raw `items =`) so the synthetic
             // ".." row is prepended on the cache fast-paint too — otherwise it
             // vanished as soon as a folder's listing was cached (issue #12).
-            publishItems(base: hit.sorted, treeOn: false)
+            // `treeOn`, not a flat paint: on a same-folder reload the expanded
+            // children are still cached, and painting without them collapsed
+            // the tree for a frame on every refresh. (A navigation has already
+            // reset the tree, so this is false there.)
+            publishItems(base: hit.sorted, treeOn: treeOn)
         }
+        let hinted = isNetworkHinted(url)
         Task {
             // Single bulk pass: name + type + size + dates for every entry in a
-            // few syscalls, no per-item stat. `contentsFast` already carries the
-            // metadata the columns need, so there is no slow second pass.
-            let loaded = await fs.contentsFast(of: url, showHidden: hidden)
+            // few syscalls, no per-item stat. `listFast` already carries the
+            // metadata the columns need, so there is no slow second pass. A read
+            // that failed or broke part-way comes back EMPTY (never truncated)
+            // and takes the probe branch below like any other unlistable folder.
+            let loaded = await fs.listFast(of: url, showHidden: hidden).items
             guard token == loadToken else { return }
             // An empty result is ambiguous: genuinely empty, permission-denied, or
             // the volume just went away (network blip). Probe OFF-MAIN — both
@@ -957,32 +1147,47 @@ final class BrowserModel: Identifiable {
                 // `canListDirectory` (opendir), not `isDirectory` (stat): a dropped
                 // mount's ROOT still stats from cache, so stat would miss a stall at
                 // the share root — opendir actually contacts the server.
-                // `isLocalVolume` ALSO blocks on a stalled mount (it reads
-                // `volumeIsLocalKey`), so it must run in this same detached probe —
-                // not on the main actor — or it would beachball on exactly the
-                // network stall this branch exists to detect.
-                let probe = await Task.detached(priority: .utility) { () -> (reachable: Bool, readable: Bool, isLocal: Bool) in
+                // The locality probe ALSO blocks on a stalled mount (statfs), so
+                // it must run in this same off-main probe — not on the main
+                // actor — or it would beachball on exactly the network stall
+                // this branch exists to detect. And on the probe lane rather
+                // than a cooperative-pool thread, which a dead mount would pin.
+                let probe = await BlockingIO.probe.run { () -> (reachable: Bool, exists: Bool, readable: Bool, locality: VolumeLocality) in
                     (PathProbe.canListDirectory(url.path),
+                     FileManager.default.fileExists(atPath: url.path),
                      FileManager.default.isReadableFile(atPath: url.path),
-                     DirectoryWatcherFactory.isLocalVolume(url))
-                }.value
+                     DirectoryWatcherFactory.locality(of: url))
+                }
                 guard token == loadToken else { return }
+                // A path that is gone/silent says nothing about its volume, so
+                // it only counts as network if we already knew it was.
+                let isLocal = !Self.resolveNetwork(probe.locality, hinted: hinted)
                 // The "reconnecting to network drive" stall only makes sense for a
                 // NETWORK volume that blipped. A LOCAL path that won't list (e.g.
                 // ~/.Trash, or a permission-restricted folder) is not a network stall —
                 // falsely showing that card on the Trash was reported. So gate the
                 // stall on a non-local volume; a local failure falls through to the
                 // normal empty/access-denied handling below.
-                // `probe.isLocal`, NOT a fresh isLocalVolume() call: that reads
-                // volumeIsLocalKey, which blocks ~30s on the very stalled mount
-                // this branch detects — recomputing it here would beachball the
-                // main thread at exactly the moment the probe was made to avoid.
-                if Self.shouldNetworkStall(reachable: probe.reachable,
-                                           isLocal: probe.isLocal) {
+                // The probe's answer, NOT a fresh locality call: that blocks ~30s
+                // on the very stalled mount this branch detects — recomputing it
+                // here would beachball the main thread at exactly the moment the
+                // probe was made to avoid.
+                if Self.shouldNetworkStall(reachable: probe.reachable, isLocal: isLocal) {
                     // Volume unreachable → hold the last listing + selection, flag the
                     // stall, and retry until it comes back. Don't wipe `allItems`.
                     networkStalled = true
-                    if !preserveSelection { selection = priorSelection }
+                    if Self.stallKeepsListing(listed: listedURL, current: url) {
+                        if !preserveSelection { selection = priorSelection }
+                    } else {
+                        // Navigated INTO a stalled volume: what's on screen is the
+                        // PREVIOUS folder. Holding it (and its selection) under the
+                        // new path let ⌘⌫ / a drag act on files of a folder the path
+                        // bar no longer names — show the card over an empty listing.
+                        allItems = []
+                        listedURL = url
+                        selection.removeAll()
+                        recomputeItems()
+                    }
                     selectedItemsCache = nil
                     isLoading = false
                     scheduleStallRetry(token: token)
@@ -990,14 +1195,20 @@ final class BrowserModel: Identifiable {
                 }
                 networkStalled = false
                 allItems = loaded
-                accessDenied = !probe.readable
+                listedURL = url
+                // "No permission" only for a folder that is actually THERE. One
+                // that was deleted/renamed under the tab is missing, not locked.
+                accessDenied = probe.exists && !probe.readable
+                folderMissing = !probe.exists
                 recomputeItems()
                 isLoading = false
                 return
             }
             networkStalled = false
             allItems = loaded
+            listedURL = url
             accessDenied = false
+            folderMissing = false
             recomputeItems()
             isLoading = false
         }
@@ -1015,9 +1226,9 @@ final class BrowserModel: Identifiable {
             let url = currentURL
             // Cheap reachability poll off-main; only pay for a full reload once the
             // volume answers again.
-            let back = await Task.detached(priority: .utility) {
+            let back = await BlockingIO.probe.run {
                 PathProbe.canListDirectory(url.path)
-            }.value
+            }
             guard token == loadToken, networkStalled else { return }
             if back { reload() }
             else { scheduleStallRetry(token: token, attempt: min(attempt + 1, 5)) }
@@ -1040,6 +1251,7 @@ final class BrowserModel: Identifiable {
                     return
                 }
                 guard token == loadToken else { return }
+                listedURL = nil
                 allItems = entries
                     .filter { hidden || (!$0.name.hasPrefix(".") && !WindowsSystemFiles.isHidden($0.name)) }
                     .map { e in
@@ -1053,7 +1265,7 @@ final class BrowserModel: Identifiable {
                 isLoading = false
             } catch {
                 guard token == loadToken else { return }
-                allItems = []; recomputeItems()
+                allItems = []; listedURL = nil; recomputeItems()
                 remoteError = error.localizedDescription
                 isLoading = false
             }
@@ -1074,10 +1286,12 @@ final class BrowserModel: Identifiable {
             switch host {
             case "recents":
                 let urls = RecentFiles.shared.items
-                built = await Task.detached(priority: .userInitiated) {
+                // Recent files can live on a share that has since gone away —
+                // these stats block like any other, so off the cooperative pool.
+                built = await BlockingIO.listing.run {
                     let fm = FileManager.default
                     return urls.compactMap { fm.fileExists(atPath: $0.path) ? FileItem(url: $0) : nil }
-                }.value
+                }
             case "smartfolder":
                 let folder = UUID(uuidString: currentURL.lastPathComponent)
                     .flatMap { SmartFoldersStore.shared.folder(id: $0) }
@@ -1093,6 +1307,7 @@ final class BrowserModel: Identifiable {
             }
             guard token == loadToken else { return }
             allItems = built
+            listedURL = nil
             recomputeItems()
             isLoading = false
         }
@@ -1185,6 +1400,15 @@ final class BrowserModel: Identifiable {
                     return
                 }
             }
+            // A snapshot does not hold everything: a nested git repo is stored as
+            // a bare commit id and ignored files not at all. Deleting those is
+            // still allowed (they go to the Trash) — but not silently under the
+            // "protected by the vault" promise.
+            let urls = targets.map(\.url)
+            let unprotected = await Task.detached(priority: .userInitiated) {
+                VaultService.unprotectedPaths(among: urls, at: folder)
+            }.value
+            guard Self.confirmUnprotectedDelete(unprotected) else { return }
             FileTransfer.shared.trashItems(targets) { [weak self] in
                 guard let self else { return }
                 self.reload()
@@ -1194,13 +1418,42 @@ final class BrowserModel: Identifiable {
         }
     }
 
+    /// Ask before trashing vault items the snapshot couldn't capture. `nil` =
+    /// git couldn't say, which is asked about too. Headless runs can't show a
+    /// modal and proceed (the items still land in the Trash).
+    private static func confirmUnprotectedDelete(_ unprotected: [String]?) -> Bool {
+        if let unprotected, unprotected.isEmpty { return true }
+        guard NSApplication.shared.isRunning else { return true }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = L("Some items aren’t in the vault snapshot", "일부 항목은 볼트 스냅샷에 들어 있지 않습니다")
+        let list = unprotected.map { paths in
+            paths.prefix(5).joined(separator: "\n")
+                + (paths.count > 5 ? L("\nand \(paths.count - 5) more", "\n외 \(paths.count - 5)건") : "")
+        } ?? L("The vault couldn’t check what the snapshot covers.", "스냅샷이 무엇을 담았는지 볼트가 확인하지 못했습니다.")
+        alert.informativeText = list + "\n\n" + L(
+            "They will move to the Trash, but can’t be restored from the vault timeline once the Trash is emptied.",
+            "휴지통으로 이동하지만, 휴지통을 비운 뒤에는 볼트 타임라인에서 복원할 수 없습니다.")
+        alert.addButton(withTitle: L("Move to Trash", "휴지통으로 이동"))
+        alert.addButton(withTitle: L("Cancel", "취소"))
+        return alert.runModal() == .alertFirstButtonReturn
+    }
+
     func duplicateSelection() {
-        let copies = FileOperations.duplicate(selectedItems)
-        reload()
-        broadcast(dirs: [currentURL.standardizedFileURL.path])
-        // Select the new copies so they're ready to move/copy to the other pane
-        // without reaching for the mouse (issue #31).
-        selectWhenLoaded(copies)
+        let folder = currentURL
+        // Off-main: ⌘D on a big folder (or anything on a network share) ran
+        // copyItem on the main actor — a beachball with no cancel.
+        FileOperations.duplicateInBackground(selectedItems) { [weak self] copies in
+            guard let self else { return }
+            self.broadcast(dirs: [folder.standardizedFileURL.path])
+            // The user may have navigated away while a long copy ran — don't
+            // yank this tab's listing/selection around for another folder.
+            guard self.currentURL == folder else { return }
+            self.reload()
+            // Select the new copies so they're ready to move/copy to the other pane
+            // without reaching for the mouse (issue #31).
+            self.selectWhenLoaded(copies)
+        }
     }
 
     func makeNewFolder() {
@@ -1225,7 +1478,7 @@ final class BrowserModel: Identifiable {
     /// #31) without a fragile fixed delay.
     private func selectWhenLoaded(_ urls: [URL], renameFirst: Bool = false) {
         guard !urls.isEmpty else { return }
-        let token = loadToken
+        let token = waitEpoch
         var versionBefore = itemsVersion
         let targets = Set(urls.map { $0.standardizedFileURL.path })
         Task { @MainActor in
@@ -1318,15 +1571,27 @@ final class BrowserModel: Identifiable {
 
     /// Navigate to a file's parent folder and select the file once the listing
     /// lands (used by the ⌘K palette).
+    ///
+    /// Selection waits for the listing to COMMIT (`selectWhenLoaded`, cancelled
+    /// by a newer navigation) — it used to be a blind 180ms sleep, which missed
+    /// the file whenever the folder took longer than that to list (any network
+    /// folder) and could select into whatever folder the user had moved on to.
     func revealFile(_ url: URL) {
         let parent = url.deletingLastPathComponent()
-        if parent.path != currentURL.path { navigate(to: parent) }
-        Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 180_000_000)
-            if let match = items.first(where: { $0.url.path == url.path }) {
-                selection = [match.id]
+        let wanted = url.standardizedFileURL.path
+        if parent.standardizedFileURL.path != currentURL.standardizedFileURL.path {
+            navigate(to: parent)
+        } else if !isLoading {
+            // Already here with a settled listing: select now if the row exists.
+            if let match = items.first(where: { $0.url.standardizedFileURL.path == wanted }) {
+                select(match)
+                return
             }
+            // Not listed — the file is newer than the listing (the palette's
+            // index can be ahead of it). Re-read, then select.
+            reload(preserveSelection: true)
         }
+        selectWhenLoaded([url])
     }
 
     // MARK: - Keyboard-driven actions
@@ -1378,7 +1643,10 @@ final class BrowserModel: Identifiable {
             selection = [items[cursor].id]
             return
         }
-        let anchor = selAnchor ?? (current ?? cursor)
+        // Only `selCursor` is re-validated above. The anchor can outlive a shrink
+        // of `items` (external delete, collapsed folder, filter) while the cursor
+        // row survives — an anchor past the end trapped on `items[lo...hi]`.
+        let anchor = selAnchor.flatMap { $0 < n ? $0 : nil } ?? (current ?? cursor)
         selAnchor = anchor
         selCursor = cursor
         if viewMode == .icons, !grouped {
@@ -1663,7 +1931,11 @@ final class BrowserModel: Identifiable {
 
     /// The row currently being renamed inline (Finder-style edit in place). The
     /// content views show an editable field for this item instead of a label.
-    var editingItemID: FileItem.ID?
+    var editingItemID: FileItem.ID? {
+        // The rename closed: a watcher refresh held back to protect the edit
+        // field can run now (a no-op if the commit reloads anyway).
+        didSet { if oldValue != nil, editingItemID == nil { flushPendingRefreshSoon() } }
+    }
 
     /// Begin inline rename on the (single) selection.
     func beginRename() {
@@ -1735,17 +2007,14 @@ final class BrowserModel: Identifiable {
             message: L("Replace text in each name:", "각 이름에서 찾아 바꿀 텍스트:"),
             label1: L("Find", "찾기"), label2: L("Replace with", "바꾸기"), action: L("Rename", "변경")),
               !find.isEmpty else { return }
-        var renamed: [(from: URL, to: URL)] = []
-        for item in targets {
+        let requests = targets.compactMap { item -> FileOperations.RenameRequest? in
             let newName = item.name.replacingOccurrences(of: find, with: replace)
-            if newName != item.name,
-               let dest = FileOperations.rename(item, to: newName, recordUndo: false) {
-                renamed.append((from: item.url, to: dest))
-            }
+            return newName == item.name ? nil : .init(url: item.url, newName: newName)
         }
-        // One coalesced undo for the whole batch, not one per file (RN-001).
-        if !renamed.isEmpty { FileUndo.shared.record(.move(renamed)) }
-        reload()
+        // Off-main, one coalesced undo for the whole batch (RN-001) and ONE alert
+        // for every failure: the per-item rename blocked the main actor once per
+        // file on a network share and raised a modal per name collision.
+        FileOperations.renameBatch(requests) { [weak self] _ in self?.reload() }
     }
 
     /// Bumped to ask the path bar to begin inline path editing (⌘L / "Go to

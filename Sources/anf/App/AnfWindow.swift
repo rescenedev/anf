@@ -28,19 +28,25 @@ enum WindowRegistry {
     /// menu should target right now.
     static var current: WorkspaceModel? {
         if case .some(let forced) = testOverride { return forced }
-        if let w = NSApp.keyWindow ?? NSApp.mainWindow, let ws = map[ObjectIdentifier(w)] {
-            return ws
-        }
-        return controllers.first?.workspace
+        return Self.target(key: NSApp.keyWindow, main: NSApp.mainWindow,
+                           lookup: { map[ObjectIdentifier($0)] })
+            ?? controllers.first?.workspace
     }
 
     /// The controller of the key (or main) window.
     static var currentController: AnfWindowController? {
-        if let w = NSApp.keyWindow ?? NSApp.mainWindow,
-           let c = controllers.first(where: { $0.window === w }) {
-            return c
-        }
-        return controllers.first
+        Self.target(key: NSApp.keyWindow, main: NSApp.mainWindow,
+                    lookup: { w in controllers.first { $0.window === w } })
+            ?? controllers.first
+    }
+
+    /// Key window first, then main — each tried on its OWN. `key ?? main` gave up
+    /// on main whenever an auxiliary panel (Get Info, Preview, About…) was key:
+    /// the panel isn't registered, so the lookup fell through to the first-opened
+    /// window and shortcuts hit the wrong window's selection. A panel is never
+    /// main, so main is still the browser window it was opened from.
+    static func target<T>(key: NSWindow?, main: NSWindow?, lookup: (NSWindow) -> T?) -> T? {
+        key.flatMap(lookup) ?? main.flatMap(lookup)
     }
 
     static func workspace(for window: NSWindow?) -> WorkspaceModel? {
@@ -225,6 +231,9 @@ final class AnfWindowController: NSObject, NSWindowDelegate {
     func windowWillClose(_ notification: Notification) {
         workspace.save()
         saveFrame()
+        // After save(): a closed window's shells/ssh sessions must not outlive
+        // it (they used to run, master fds open, until the app quit).
+        workspace.terminateAllTerminals()
         OverlayKeeper.release(for: window)   // tear down per-window observers
         if let splitObserver { NotificationCenter.default.removeObserver(splitObserver) }
         WindowRegistry.deregister(self)

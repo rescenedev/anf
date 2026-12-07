@@ -42,6 +42,10 @@ final class KeyboardController: NSObject, @preconcurrency QLPreviewPanelDataSour
                 || NSApp.keyWindow?.attachedSheet != nil {
                 return event
             }
+            // An auxiliary panel that is key owns its keys (see EscPanel).
+            if let panel = NSApp.keyWindow as? EscPanel, !panel.drivesBrowserKeys {
+                return event
+            }
             if event.type == .otherMouseDown {
                 return self.handleMouse(event) ? nil : event
             }
@@ -97,8 +101,11 @@ final class KeyboardController: NSObject, @preconcurrency QLPreviewPanelDataSour
         }
         if isEditingText { return false }
         // The sidebar owns its arrow keys, including native disclosure handling.
+        // …and Return/Enter: rows that connect or change the layout (SSH, FTP,
+        // saved views) no longer open on arrow keys, so Return is their keyboard
+        // path — the browser's Return→rename binding must not swallow it.
         if NSApp.keyWindow?.firstResponder is SidebarOutlineView,
-           (123...126).contains(e.keyCode),
+           (123...126).contains(e.keyCode) || e.keyCode == 36 || e.keyCode == 76,
            flagsAll.intersection([.command, .control, .option]).isEmpty {
             return false
         }
@@ -329,9 +336,14 @@ final class KeyboardController: NSObject, @preconcurrency QLPreviewPanelDataSour
     /// After navigation the first responder can be (or stay) in the sidebar, so
     /// the keyboard focus ring lands on a sidebar row. Pull focus back to the
     /// first file table on the content side of the split.
-    private func refocusContent() {
+    private func refocusContent() { Self.refocusContent(in: NSApp.keyWindow) }
+
+    /// Shared with the sidebar: a MOUSE click on a sidebar folder means "show
+    /// me that folder", so the arrows that follow belong to its files — left in
+    /// the sidebar they walked the favorites instead (and navigated on each step).
+    static func refocusContent(in window: NSWindow?) {
         DispatchQueue.main.async {
-            guard let window = NSApp.keyWindow,
+            guard let window,
                   let split = window.anfSplitViewController,
                   split.splitViewItems.count > 1 else { return }
             let contentRoot = split.splitViewItems[1].viewController.view
@@ -340,6 +352,11 @@ final class KeyboardController: NSObject, @preconcurrency QLPreviewPanelDataSour
             }
             if let table = Self.firstTableView(in: contentRoot) {
                 window.makeFirstResponder(table)
+            } else if window.firstResponder is SidebarOutlineView {
+                // Icon/column/gallery modes have no table to hand focus to; the
+                // key monitor drives them regardless of first responder, so it
+                // is enough to take focus OFF the sidebar.
+                window.makeFirstResponder(nil)
             }
         }
     }
@@ -414,6 +431,9 @@ final class KeyboardController: NSObject, @preconcurrency QLPreviewPanelDataSour
     }
 
     private var previewURLs: [URL] {
+        // Quick Look can outlive the last window (its panel is app-level) and
+        // still query its data source — `model` force-unwraps the workspace.
+        guard workspace != nil else { return [] }
         let sel = model.selectedItems.map(\.url)
         if !sel.isEmpty { return sel }
         if let first = model.items.first { return [first.url] }
@@ -435,6 +455,14 @@ final class KeyboardController: NSObject, @preconcurrency QLPreviewPanelDataSour
     func numberOfPreviewItems(in panel: QLPreviewPanel!) -> Int { previewURLs.count }
 
     func previewPanel(_ panel: QLPreviewPanel!, previewItemAt index: Int) -> QLPreviewItem! {
-        previewURLs[index] as NSURL
+        Self.previewItem(at: index, in: previewURLs).map { $0 as NSURL }
+    }
+
+    /// `previewURLs` follows the LIVE selection, but the panel only re-asks for
+    /// the count on reloadData(). Shrink the selection by mouse with the panel
+    /// open and it still requests its old indices — nil (a blank item) instead
+    /// of trapping on the subscript.
+    static func previewItem(at index: Int, in urls: [URL]) -> URL? {
+        urls.indices.contains(index) ? urls[index] : nil
     }
 }

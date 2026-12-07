@@ -160,6 +160,9 @@ final class PaneModel: Identifiable {
     private(set) var tabs: [BrowserModel]
     var activeIndex: Int = 0 {
         didSet {
+            // Pure renumbering (a tab closed/moved elsewhere in the strip): the
+            // SAME tab stays active, nobody was left or entered — no snapping.
+            guard !renumbering else { return }
             // Snap the tab we just LEFT back to its lock, so a pinned tab always
             // rests at — and its chip is labeled with — its locked folder once
             // it's no longer active, instead of lingering on the temporary place
@@ -173,6 +176,18 @@ final class PaneModel: Identifiable {
             guard tabs.indices.contains(activeIndex) else { return }
             snapToLock(tabs[activeIndex])
         }
+    }
+
+    @ObservationIgnored private var renumbering = false
+
+    /// Point `activeIndex` at the tab that is ALREADY active after the tab array
+    /// changed under it. Skips the didSet's lock-snapping: that is for real tab
+    /// switches, and here it would yank a pinned tab the user is browsing in
+    /// back to its lock just because a neighbour was closed or dragged.
+    private func renumberActive(to index: Int) {
+        renumbering = true
+        activeIndex = index
+        renumbering = false
     }
 
     /// Return a locked tab to its locked folder if it has wandered off.
@@ -198,7 +213,7 @@ final class PaneModel: Identifiable {
         tabs.forEach { configure($0) }
     }
 
-    var current: BrowserModel { tabs[min(activeIndex, tabs.count - 1)] }
+    var current: BrowserModel { tabs[clampedIndex(activeIndex, count: tabs.count)] }
 
     private func configure(_ model: BrowserModel) {
         model.onActivity = onActivity
@@ -209,7 +224,7 @@ final class PaneModel: Identifiable {
         guard !models.isEmpty else { return }
         models.forEach { configure($0) }
         tabs = models
-        self.activeIndex = max(0, min(activeIndex, models.count - 1))
+        self.activeIndex = clampedIndex(activeIndex, count: models.count)
     }
 
     func newTab(at url: URL? = nil) {
@@ -222,8 +237,16 @@ final class PaneModel: Identifiable {
 
     func closeTab(_ idx: Int) {
         guard tabs.count > 1, tabs.indices.contains(idx) else { return }
+        let wasActive = activeIndex
         tabs.remove(at: idx)
-        if activeIndex >= tabs.count { activeIndex = tabs.count - 1 }
+        if idx < wasActive {
+            // Everything right of the closed tab shifted left by one — follow the
+            // active tab. Leaving the index alone silently switched the pane to
+            // the right-hand neighbour whenever a tab LEFT of the active one closed.
+            renumberActive(to: wasActive - 1)
+        } else if activeIndex >= tabs.count {
+            activeIndex = tabs.count - 1   // closed the active, last tab → its left neighbour
+        }
     }
 
     func closeCurrent() { closeTab(activeIndex) }
@@ -243,7 +266,7 @@ final class PaneModel: Identifiable {
         var copy = tabs
         copy.insert(copy.remove(at: src), at: dst)
         tabs = copy
-        if let i = tabs.firstIndex(where: { $0 === active }) { activeIndex = i }
+        if let i = tabs.firstIndex(where: { $0 === active }) { renumberActive(to: i) }
     }
 }
 
@@ -445,9 +468,22 @@ final class WorkspaceModel {
         if terminals.isEmpty {
             showTerminal = false
             activeTerminalIndex = 0
+        } else if index < activeTerminalIndex {
+            // Sessions right of the closed one shifted left — stay on the SAME
+            // session instead of silently switching to its right neighbour.
+            activeTerminalIndex -= 1
         } else if activeTerminalIndex >= terminals.count {
             activeTerminalIndex = terminals.count - 1
         }
+    }
+
+    /// Kill every terminal session of this workspace (its window is closing).
+    /// Without this the shells/ssh sessions keep running, master fds open, until
+    /// the app quits. `showTerminal` is left alone: it is persisted drawer state.
+    func terminateAllTerminals() {
+        terminals.forEach { $0.view.terminate() }
+        terminals = []
+        activeTerminalIndex = 0
     }
 
     /// Browse `host` over SFTP directly in the active pane (no terminal, no
@@ -503,7 +539,6 @@ final class WorkspaceModel {
         let home = FileManager.default.homeDirectoryForCurrentUser
         panes = (0..<4).map { _ in PaneModel(start: home) }
         restore()
-        loadPinSnapshots()
         wireActivity()
         // "previewTextSize" in the ⌘, settings file applies live on reload.
         observerTokens.append(NotificationCenter.default.addObserver(
@@ -537,6 +572,16 @@ final class WorkspaceModel {
                 }
             }
         })
+        // The window that was main most recently owns the saved layout (see save()).
+        observerTokens.append(NotificationCenter.default.addObserver(
+            forName: NSWindow.didBecomeMainNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            MainActor.assumeIsolated {
+                guard let self, let window = note.object as? NSWindow,
+                      WindowRegistry.workspace(for: window) === self else { return }
+                Self.layoutOwner = self
+            }
+        })
         // Index the focused folder's subtree (not all of home) so the first ⌘K is
         // instant and the scope follows the focused pane.
         FileIndex.shared.build(for: active.currentURL)
@@ -545,6 +590,7 @@ final class WorkspaceModel {
         if let forced = ProcessInfo.processInfo.environment["ANF_LAYOUT"],
            let l = PaneLayout(rawValue: forced) {
             layout = l
+            activePane = clampedIndex(activePane, count: l.count)
         }
     }
 
@@ -587,8 +633,35 @@ final class WorkspaceModel {
         var panes: [PaneState]
     }
 
+    /// The workspace whose window was MAIN most recently. There is one saved
+    /// layout (`anf.workspace.v1`) but every window saves — on losing key, on
+    /// close, and all of them at quit — so the layout restored at next launch
+    /// was whichever window happened to write last (at quit: the last one in
+    /// the registry, not the one the user was looking at). Deliberate rule:
+    /// the next launch restores the window the user last worked in. Restoring
+    /// EVERY window is a separate feature this does not attempt.
+    private static weak var layoutOwner: WorkspaceModel?
+
+    /// Whether this workspace may write the shared layout key. A workspace with
+    /// no registered window (tests, headless harnesses) always may; among real
+    /// windows only the owner may — unless the owner's window is gone.
+    private var ownsSavedLayout: Bool {
+        let live = WindowRegistry.controllers.map(\.workspace)
+        guard live.contains(where: { $0 === self }) else { return true }
+        // A window is shown before it is registered, so its very first
+        // become-main can slip past the observer — fall back to asking AppKit.
+        // …so ask AppKit FIRST: a window opened with ⌘N never became the stored
+        // owner, and quitting from it restored the older window's layout. The
+        // stored owner only answers when no window is main (app deactivated).
+        let owner = WindowRegistry.workspace(for: NSApplication.shared.mainWindow) ?? Self.layoutOwner
+        guard let owner, live.contains(where: { $0 === owner }) else { return true }
+        return owner === self
+    }
+
     func save() {
-        let fm = FileManager.default
+        // Pin memory is shared data, keyed per pin: it is saved for EVERY window.
+        defer { rememberPinContext() }
+        guard ownsSavedLayout else { return }
         let state = State(
             layout: layout.rawValue,
             activePane: activePane,
@@ -607,8 +680,8 @@ final class WorkspaceModel {
             panes: panes.prefix(layout.count).map { pane in
                 PaneState(
                     tabs: pane.tabs.map {
-                        TabState(path: $0.currentURL.path, viewMode: $0.viewMode.rawValue,
-                                 locked: $0.lockedURL?.path,   // persist tab pin (issue #29)
+                        TabState(path: TabLocation.persisted($0.currentURL), viewMode: $0.viewMode.rawValue,
+                                 locked: $0.lockedURL.map(TabLocation.persisted),   // persist tab pin (issue #29)
                                  network: $0.isOnNetworkVolume ? true : nil)
                     },
                     activeIndex: pane.activeIndex
@@ -618,15 +691,9 @@ final class WorkspaceModel {
         if let data = try? JSONEncoder().encode(state) {
             UserDefaults.standard.set(data, forKey: Self.stateKey)
         }
-        _ = fm
-        // Keep the active pin's remembered split in lockstep (layout edits, tab
-        // changes, ratio drags all funnel through save), so quitting mid-context
-        // still restores the arrangement next launch.
-        if let path = activePinPath {
-            if layout.count > 1 { pinSnapshots[path] = captureSnapshot() }
-            else { pinSnapshots.removeValue(forKey: path) }
-            persistPinSnapshots()
-        }
+        // (The deferred rememberPinContext keeps the active pin's remembered
+        // split in lockstep — layout edits, tab changes and ratio drags all
+        // funnel through save — so quitting mid-context still restores it.)
     }
 
     private func restore() {
@@ -659,25 +726,34 @@ final class WorkspaceModel {
         // path across all panes concurrently in one timeout window, not one blocking
         // probe per tab (which summed to seconds for a multi-tab NAS Workspace).
         let validPaths = PathProbe.existingDirectories(
-            state.panes.prefix(panes.count).flatMap { $0.tabs.map(\.path) })
+            state.panes.prefix(panes.count).flatMap { $0.tabs.map(\.path) }.filter(TabLocation.isLocalPath))
         for (i, paneState) in state.panes.enumerated() where i < layout.count && i < panes.count {
             // Network tabs are kept even when their path doesn't answer: right
             // after login the share simply isn't MOUNTED yet — dropping the tab
             // here (and then saving that state) permanently lost the user's
             // pinned network folder (#101). The reconnect card + auto-remount
             // handle the not-yet-mounted window at runtime.
-            let validTabs = paneState.tabs.filter { validPaths.contains($0.path) || $0.network == true }
+            // Remote/virtual tabs (stored as a URL, see TabLocation) have nothing
+            // on disk to probe — they come back as what they were.
+            let validTabs = paneState.tabs.filter {
+                validPaths.contains($0.path) || $0.network == true || !TabLocation.isLocalPath($0.path)
+            }
             guard !validTabs.isEmpty else { continue }
             let pane = panes[i]
             let models = validTabs.map { ts -> BrowserModel in
-                let m = BrowserModel(start: URL(fileURLWithPath: ts.path))
+                // knownNetwork: an unmounted share can't answer "are you network?",
+                // and an unknown answer must not downgrade the saved fact — or the
+                // next save drops the flag and the launch after that drops the tab.
+                let m = BrowserModel(start: TabLocation.url(from: ts.path),
+                                     knownNetwork: ts.network == true)
                 if let vm = ViewMode(rawValue: ts.viewMode) { m.setRestoredViewMode(vm) }
-                if let lp = ts.locked { m.lockedURL = URL(fileURLWithPath: lp) }   // restore tab pin (#29)
+                if let lp = ts.locked { m.lockedURL = TabLocation.url(from: lp) }   // restore tab pin (#29)
                 return m
             }
-            pane.replaceTabs(models, activeIndex: min(paneState.activeIndex, models.count - 1))
+            pane.replaceTabs(models, activeIndex: clampedIndex(paneState.activeIndex, count: models.count))
         }
-        activePane = min(state.activePane, layout.count - 1)
+        // Saved state is external data — a negative index must not reach panes[-1].
+        activePane = clampedIndex(state.activePane, count: layout.count)
     }
 
     // MARK: - Saved Views (named window arrangements)
@@ -692,7 +768,7 @@ final class WorkspaceModel {
             panes: panes.prefix(layout.count).map { pane in
                 ViewSnapshot.Pane(
                     tabs: pane.tabs.map {
-                        ViewSnapshot.Tab(path: $0.currentURL.path, viewMode: $0.viewMode.rawValue,
+                        ViewSnapshot.Tab(path: TabLocation.persisted($0.currentURL), viewMode: $0.viewMode.rawValue,
                                          network: $0.isOnNetworkVolume ? true : nil)
                     },
                     activeIndex: pane.activeIndex)
@@ -706,19 +782,25 @@ final class WorkspaceModel {
         splitRatioH = Self.clampSplitRatio(CGFloat(snap.splitRatioH))
         splitRatioV = Self.clampSplitRatio(CGFloat(snap.splitRatioV))
         let validPaths = PathProbe.existingDirectories(
-            snap.panes.prefix(panes.count).flatMap { $0.tabs.map(\.path) })
+            snap.panes.prefix(panes.count).flatMap { $0.tabs.map(\.path) }.filter(TabLocation.isLocalPath))
         for (i, paneState) in snap.panes.enumerated() where i < panes.count {
-            // Same keep-network rule as restore() — see the comment there (#101).
-            let validTabs = paneState.tabs.filter { validPaths.contains($0.path) || $0.network == true }
+            // Same keep-network / keep-remote rules as restore() — see there (#101).
+            let validTabs = paneState.tabs.filter {
+                validPaths.contains($0.path) || $0.network == true || !TabLocation.isLocalPath($0.path)
+            }
             guard !validTabs.isEmpty else { continue }
             let models = validTabs.map { ts -> BrowserModel in
-                let m = BrowserModel(start: URL(fileURLWithPath: ts.path))
+                // knownNetwork: an unmounted share can't answer "are you network?",
+                // and an unknown answer must not downgrade the saved fact — or the
+                // next save drops the flag and the launch after that drops the tab.
+                let m = BrowserModel(start: TabLocation.url(from: ts.path),
+                                     knownNetwork: ts.network == true)
                 if let vm = ViewMode(rawValue: ts.viewMode) { m.setRestoredViewMode(vm) }
                 return m
             }
-            panes[i].replaceTabs(models, activeIndex: min(paneState.activeIndex, models.count - 1))
+            panes[i].replaceTabs(models, activeIndex: clampedIndex(paneState.activeIndex, count: models.count))
         }
-        activePane = min(snap.activePane, layout.count - 1)
+        activePane = clampedIndex(snap.activePane, count: layout.count)
         save()
     }
 
@@ -770,35 +852,20 @@ final class WorkspaceModel {
     /// set, every save() keeps that pin's arrangement up to date, so pin A →
     /// split & arrange → pin B → pin A restores A's split exactly.
     @ObservationIgnored private var activePinPath: String?
-    /// Last multi-pane arrangement per pinned folder, persisted across launches.
+    /// The last multi-pane arrangement per pinned folder lives in
+    /// `PinSnapshotStore` — shared by every window, persisted across launches.
     /// Single-pane contexts are intentionally NOT remembered: a pin click is a
     /// plain "go there" unless the user split while inside it.
-    @ObservationIgnored private var pinSnapshots: [String: ViewSnapshot] = [:]
-    private static let pinSnapshotsKey = "anf.pinSnapshots.v1"
 
-    private func loadPinSnapshots() {
-        guard let data = UserDefaults.standard.data(forKey: Self.pinSnapshotsKey),
-              let decoded = try? JSONDecoder().decode([String: ViewSnapshot].self, from: data)
-        else { return }
-        pinSnapshots = decoded
-    }
-
-    private func persistPinSnapshots() {
-        if let data = try? JSONEncoder().encode(pinSnapshots) {
-            UserDefaults.standard.set(data, forKey: Self.pinSnapshotsKey)
-        }
-    }
-
-    /// Record (or forget) the arrangement of the pin context being left: a split
-    /// is worth coming back to; collapsing to a single pane dissolves it.
+    /// Record (or forget) the arrangement of the pin context this window is in
+    /// (or is leaving): a split is worth coming back to; collapsing to a single
+    /// pane dissolves it. Touches only this pin's entry.
     private func rememberPinContext() {
         guard let path = activePinPath else { return }
-        if layout.count > 1 { pinSnapshots[path] = captureSnapshot() }
-        else { pinSnapshots.removeValue(forKey: path) }
-        persistPinSnapshots()
+        PinSnapshotStore.set(layout.count > 1 ? captureSnapshot() : nil, for: path)
     }
 
-    var activePaneModel: PaneModel { panes[min(activePane, panes.count - 1)] }
+    var activePaneModel: PaneModel { panes[clampedIndex(activePane, count: panes.count)] }
     var active: BrowserModel { activePaneModel.current }
 
     func focusPane(_ i: Int) {
@@ -828,7 +895,7 @@ final class WorkspaceModel {
         activePinPath = nil   // cleared during the transition so save() can't
                               // stamp the old pin with the new arrangement
         let path = url.standardizedFileURL.path
-        if let snap = pinSnapshots[path] {
+        if let snap = PinSnapshotStore.snapshot(for: path) {
             // This pin had a split going — bring the whole arrangement back.
             activeViewID = nil
             applySnapshot(snap)

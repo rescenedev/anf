@@ -55,11 +55,12 @@ private struct ColumnList: View {
         ScrollView {
             LazyVStack(spacing: 1) {
                 ForEach(items) { item in
-                    ColumnRow(
-                        item: item,
-                        isSelected: highlightedChild == item.url
-                            || model.selection.contains(item.id)
-                    )
+                    // Selection is read INSIDE the row (ColumnRowSlot), not
+                    // here: read in this body it made every selection change
+                    // re-evaluate the whole ForEach for every column — a
+                    // 26k-entry ancestor column re-diffed 26k rows per click.
+                    // Now only the materialized rows observe the selection.
+                    ColumnRowSlot(model: model, item: item, highlightedChild: highlightedChild)
                     .onTapGesture {
                         onFocus()
                         if item.isBrowsableContainer {
@@ -80,9 +81,34 @@ private struct ColumnList: View {
         .task(id: "\(directory.path)|\(String(describing: model.sort))|\(model.showHidden)") {
             // contentsFast = getattrlistbulk (no per-item stat) — the slow
             // resourceValues path took 1s+ for a 26k-entry column.
-            items = fs.sorted(await fs.contentsFast(of: directory, showHidden: model.showHidden),
-                              by: model.sort)
+            let dir = directory, order = model.sort, hidden = model.showHidden, fs = fs
+            let listing = await fs.contentsFast(of: dir, showHidden: hidden)
+            guard !Task.isCancelled else { return }
+            // `.task` bodies run on the main actor, so sorting inline meant a
+            // 26k-name localizedStandardCompare sort (Kind: a localized type
+            // lookup per comparison) on main for EVERY ancestor column. Sort
+            // detached; `.task(id:)` cancels this body when the key changes,
+            // and the isCancelled check below drops a result that lost the race.
+            let sorted = await Task.detached(priority: .userInitiated) {
+                fs.sorted(listing, by: order)
+            }.value
+            guard !Task.isCancelled else { return }
+            items = sorted
         }
+    }
+}
+
+/// One column row plus its selection state. A separate view so the
+/// `model.selection` dependency is registered per materialized row rather than
+/// on the column's body (see ColumnList).
+private struct ColumnRowSlot: View {
+    let model: BrowserModel
+    let item: FileItem
+    let highlightedChild: URL?
+
+    var body: some View {
+        ColumnRow(item: item,
+                  isSelected: highlightedChild == item.url || model.selection.contains(item.id))
     }
 }
 

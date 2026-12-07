@@ -24,7 +24,7 @@ enum ArchiveService {
                     return out
                 }
                 // Multiple items: zip -r from the parent directory.
-                return run("/usr/bin/zip", ["-r", "-q", dest.path] + paths, cwd: dir)
+                return run("/usr/bin/zip", zipArguments(dest: dest, names: paths), cwd: dir)
             }.value
             if let error {
                 FileOperations.presentFailures(L("Couldn’t compress", "압축하지 못했습니다"), [error])
@@ -97,6 +97,12 @@ enum ArchiveService {
                 }
             }.value
             if let error {
+                // `dest` is a fresh unique name this call picked, so whatever is
+                // there is OUR half-extracted tree — don't leave it looking like a
+                // finished extraction with no undo record.
+                await Task.detached(priority: .utility) {
+                    try? FileManager.default.removeItem(atPath: destPath)
+                }.value
                 FileOperations.presentFailures(L("Couldn’t extract", "압축을 풀지 못했습니다"), [error])
             } else {
                 FileUndo.shared.record(.created([dest]))
@@ -149,6 +155,14 @@ enum ArchiveService {
         }
     }
 
+    /// Arguments for a multi-item `zip -r`. Every name gets a "./" prefix so one
+    /// that starts with "-" stays a path: a file literally named "-m" was parsed
+    /// as zip's move-into-archive option and DELETED the other selected originals
+    /// (zip strips the "./" from the stored entry names).
+    nonisolated static func zipArguments(dest: URL, names: [String]) -> [String] {
+        ["-r", "-q", dest.path] + names.map { "./" + $0 }
+    }
+
     /// Run a tool; returns stderr/exit-description on failure, nil on success.
     nonisolated private static func run(_ exe: String, _ args: [String], cwd: URL? = nil) -> String? {
         let p = Process()
@@ -156,7 +170,10 @@ enum ArchiveService {
         p.arguments = args
         if let cwd { p.currentDirectoryURL = cwd }
         let errPipe = Pipe()
-        p.standardOutput = Pipe()
+        // stdout is never read, so it must not be a pipe: a tool that prints more
+        // than the ~64 KB pipe buffer (unar listing every extracted file) would
+        // block on the write and this call would never return.
+        p.standardOutput = FileHandle.nullDevice
         p.standardError = errPipe
         do { try p.run() } catch { return error.localizedDescription }
         let errData = errPipe.fileHandleForReading.readDataToEndOfFile()

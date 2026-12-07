@@ -191,21 +191,79 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource,
             guard let node = outline.item(atRow: row) as? Node,
                   let cell = outline.view(atColumn: 0, row: row, makeIfNecessary: false) as? SidebarRowCell
             else { continue }
-            cell.setHighlighted(isHighlighted(node))
+            cell.setHighlighted(isHighlighted(node) || isKeyboardCursor(row: row, node: node))
         }
     }
 
+    /// The pill normally marks WHERE YOU ARE (navigation state), and arrows
+    /// onto a folder navigate — so cursor and pill coincide. On a row arrows
+    /// only select (an SSH host, an FTP server, a saved view) nothing navigates,
+    /// and with the native selection highlight off the cursor was invisible:
+    /// Return then opened a connection to a host the user couldn't see was
+    /// selected. Draw the pill there too while the sidebar has keyboard focus.
+    private func isKeyboardCursor(row: Int, node: Node) -> Bool {
+        guard row == outline.selectedRow, outline.window?.firstResponder === outline else { return false }
+        if case .header = node.kind { return false }
+        return !Self.arrowKeyActivates(node.kind)
+    }
+
+    /// The outline moved its selection by keyboard without activating a row.
+    func keyboardCursorMoved() { refreshHighlights() }
+
     private func syncSelection() {
-        let row = (0..<outline.numberOfRows).first {
+        let selected = outline.selectedRow
+        // The keyboard cursor is parked on a row arrows don't activate (an SSH
+        // host, a saved view, a header): leave it there while the sidebar has
+        // focus, or the next highlight refresh would yank it back to the
+        // current folder and the user could never reach Return on that row.
+        if outline.window?.firstResponder === outline,
+           let node = outline.item(atRow: selected) as? Node,
+           !Self.arrowKeyActivates(node.kind) {
+            return
+        }
+        let highlighted = (0..<outline.numberOfRows).filter {
             guard let node = outline.item(atRow: $0) as? Node else { return false }
             return isHighlighted(node)
         }
+        let row = Self.selectionRow(current: selected, highlighted: highlighted)
         outline.selectRowIndexes(row.map { IndexSet(integer: $0) } ?? IndexSet(),
                                  byExtendingSelection: false)
     }
 
-    func activateSelectedRow() {
-        activate(row: outline.selectedRow)
+    /// Which row the outline selection should sit on, given the rows that
+    /// represent the active location. A folder can appear twice (Favorites AND
+    /// Locations): always taking the first match snapped the selection back up
+    /// to Favorites every time ↓ reached the Locations copy, so keyboard
+    /// traversal looped. Keep the current row when it is already a match.
+    nonisolated static func selectionRow(current: Int, highlighted: [Int]) -> Int? {
+        highlighted.contains(current) ? current : highlighted.first
+    }
+
+    /// Whether walking onto a row with ↑/↓ may activate it. Arrow-to-navigate
+    /// is for places you can browse past for free: local folders, Recents,
+    /// smart folders. Rows whose activation connects, can prompt, or swaps the
+    /// pane layout (SSH hosts, FTP servers, saved views, remote-URL favorites)
+    /// would do that once per row passed — those wait for Return or a click.
+    nonisolated static func arrowKeyActivates(_ kind: Node.Kind) -> Bool {
+        switch kind {
+        case .folder(_, _, let url, _, _):
+            return url.isFileURL || url.scheme == "anf"
+        case .smartFolderRow:
+            return true
+        case .header, .workspaceRow, .sshRow, .ftpRow:
+            return false
+        }
+    }
+
+    /// `viaArrowKey`: the selection just moved with ↑/↓ (see arrowKeyActivates);
+    /// false for Return, which activates any row like a click does.
+    func activateSelectedRow(viaArrowKey: Bool = true) {
+        let row = outline.selectedRow
+        if viaArrowKey {
+            guard let node = outline.item(atRow: row) as? Node,
+                  Self.arrowKeyActivates(node.kind) else { return }
+        }
+        activate(row: row)
     }
 
     /// Whether a node is the current highlight target (matches viewFor's logic).
@@ -402,7 +460,22 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource,
     // MARK: Clicks
 
     @objc private func rowClicked() {
-        activate(row: outline.clickedRow)
+        let row = outline.clickedRow
+        activate(row: row)
+        // Clicking a folder hands the keyboard to its file list (Finder does
+        // the same). Rows that connect or rearrange (SSH, FTP, saved views) and
+        // headers keep focus here, which is also how keyboard navigation of
+        // the sidebar is entered.
+        if let node = outline.item(atRow: row) as? Node, Self.clickReturnsFocus(node.kind) {
+            KeyboardController.refocusContent(in: view.window)
+        }
+    }
+
+    static func clickReturnsFocus(_ kind: Node.Kind) -> Bool {
+        switch kind {
+        case .folder, .smartFolderRow: return true
+        default: return false
+        }
     }
 
     private func activate(row: Int) {
@@ -635,7 +708,10 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource,
             guard let self else { return }
             switch result {
             case .success:
-                self.locations = SidebarBuilder.locations()
+                // Off-main like viewDidLoad's scan: enumerating mounted volumes
+                // can block on a dead network mount — likely right after an eject.
+                let locs = await Task.detached(priority: .utility) { SidebarBuilder.locations() }.value
+                self.locations = locs
                 self.rebuildTree()
             case .failure(let error):
                 FileOperations.presentFailures(
@@ -651,140 +727,21 @@ final class SidebarOutlineView: NSOutlineView {
     weak var controller: SidebarViewController?
 
     override func keyDown(with event: NSEvent) {
+        if event.keyCode == 36 || event.keyCode == 76 {
+            // Return / Enter: the explicit way to activate rows that arrow
+            // keys only select (SSH, FTP, saved views).
+            controller?.activateSelectedRow(viaArrowKey: false)
+            return
+        }
         super.keyDown(with: event)
         if event.keyCode == 125 || event.keyCode == 126 {
             controller?.activateSelectedRow()
+            controller?.keyboardCursorMoved()
         }
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {
         let point = convert(event.locationInWindow, from: nil)
         return controller?.menu(forRow: row(at: point))
-    }
-}
-
-// MARK: - Cells
-
-/// Section header with an optional "+" accessory (SSH).
-final class SidebarHeaderCell: NSTableCellView {
-    static let id = NSUserInterfaceItemIdentifier("anf.sidebar.header")
-    private let title = NSTextField(labelWithString: "")
-    private let addButton = NSButton()
-    private var onAdd: (() -> Void)?
-
-    static func make(_ table: NSTableView) -> SidebarHeaderCell {
-        (table.makeView(withIdentifier: id, owner: nil) as? SidebarHeaderCell) ?? SidebarHeaderCell()
-    }
-
-    override init(frame: NSRect) {
-        super.init(frame: frame)
-        identifier = Self.id
-        title.translatesAutoresizingMaskIntoConstraints = false
-        title.font = .systemFont(ofSize: 11, weight: .semibold)
-        title.textColor = .tertiaryLabelColor
-
-        addButton.translatesAutoresizingMaskIntoConstraints = false
-        addButton.bezelStyle = .inline
-        addButton.isBordered = false
-        addButton.image = NSImage(systemSymbolName: "plus", accessibilityDescription: nil)
-        addButton.contentTintColor = .secondaryLabelColor
-        addButton.target = self
-        addButton.action = #selector(addTapped)
-
-        addSubview(title)
-        addSubview(addButton)
-        NSLayoutConstraint.activate([
-            title.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 20),
-            title.centerYAnchor.constraint(equalTo: centerYAnchor),
-            addButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
-            addButton.centerYAnchor.constraint(equalTo: centerYAnchor),
-            addButton.widthAnchor.constraint(equalToConstant: 18),
-        ])
-    }
-    required init?(coder: NSCoder) { fatalError() }
-
-    func configure(title: String, showsAdd: Bool, onAdd: @escaping () -> Void) {
-        self.title.stringValue = title
-        self.addButton.isHidden = !showsAdd
-        self.onAdd = onAdd
-    }
-
-    @objc private func addTapped() { onAdd?() }
-}
-
-/// One sidebar row: icon + name (+ status dot), with the anf highlight pill.
-final class SidebarRowCell: NSTableCellView {
-    static let id = NSUserInterfaceItemIdentifier("anf.sidebar.row")
-    private let pill = NSView()
-    private let icon = NSImageView()
-    private let name = NSTextField(labelWithString: "")
-    private let dotView = NSView()
-    private var normalTint: NSColor = .labelColor
-
-    static func make(_ table: NSTableView) -> SidebarRowCell {
-        (table.makeView(withIdentifier: id, owner: nil) as? SidebarRowCell) ?? SidebarRowCell()
-    }
-
-    override init(frame: NSRect) {
-        super.init(frame: frame)
-        identifier = Self.id
-
-        pill.translatesAutoresizingMaskIntoConstraints = false
-        pill.wantsLayer = true
-        pill.layer?.cornerRadius = 8
-        pill.layer?.cornerCurve = .continuous
-
-        icon.translatesAutoresizingMaskIntoConstraints = false
-        icon.symbolConfiguration = .init(pointSize: 12, weight: .regular)
-
-        name.translatesAutoresizingMaskIntoConstraints = false
-        name.font = .systemFont(ofSize: 13)
-        name.lineBreakMode = .byTruncatingTail
-
-        dotView.translatesAutoresizingMaskIntoConstraints = false
-        dotView.wantsLayer = true
-        dotView.layer?.cornerRadius = 3.5
-
-        addSubview(pill)
-        addSubview(icon)
-        addSubview(name)
-        addSubview(dotView)
-        NSLayoutConstraint.activate([
-            pill.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
-            pill.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
-            pill.topAnchor.constraint(equalTo: topAnchor, constant: 1),
-            pill.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -1),
-            icon.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
-            icon.centerYAnchor.constraint(equalTo: centerYAnchor),
-            icon.widthAnchor.constraint(equalToConstant: 18),
-            name.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 6),
-            name.trailingAnchor.constraint(lessThanOrEqualTo: dotView.leadingAnchor, constant: -6),
-            name.centerYAnchor.constraint(equalTo: centerYAnchor),
-            dotView.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
-            dotView.centerYAnchor.constraint(equalTo: centerYAnchor),
-            dotView.widthAnchor.constraint(equalToConstant: 7),
-            dotView.heightAnchor.constraint(equalToConstant: 7),
-        ])
-    }
-    required init?(coder: NSCoder) { fatalError() }
-
-    func configure(text: String, symbol: String, tint: NSColor,
-                   highlighted: Bool, dot: NSColor?) {
-        name.stringValue = text
-        icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
-        normalTint = tint
-        setHighlighted(highlighted)
-        dotView.isHidden = dot == nil
-        dotView.layer?.backgroundColor = dot?.cgColor
-    }
-
-    /// Update selection colors without rebuilding the row during navigation.
-    func setHighlighted(_ on: Bool) {
-        name.textColor = on ? .controlAccentColor : .labelColor
-        icon.contentTintColor = on ? .controlAccentColor : normalTint
-        setAccessibilitySelected(on)
-        pill.layer?.backgroundColor = on
-            ? NSColor.labelColor.withAlphaComponent(0.12).cgColor
-            : NSColor.clear.cgColor
     }
 }

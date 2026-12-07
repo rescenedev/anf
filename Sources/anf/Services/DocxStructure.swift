@@ -30,18 +30,24 @@ final class DocxStructure: NSObject, XMLParserDelegate {
         return reader.blocks
     }
 
+    /// Largest entry the preview will inflate. Real document bodies are a few
+    /// MB; a zip entry can inflate ~1000×, so a tiny crafted docx could otherwise
+    /// expand to gigabytes in memory.
+    static let maxEntryBytes = 64 << 20
+    static let unzipTimeout: TimeInterval = 15
+
     /// `unzip -p` one entry (binary-safe). docx/hwpx are plain zip containers.
-    static func unzipEntry(_ url: URL, _ entry: String) -> Data? {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
-        p.arguments = ["-p", url.path, entry]
-        let out = Pipe()
-        p.standardOutput = out
-        p.standardError = FileHandle.nullDevice
-        do { try p.run() } catch { return nil }
-        let data = out.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
-        return p.terminationStatus == 0 && !data.isEmpty ? data : nil
+    /// Returns nil — "no preview" — when the entry is missing, unzip fails or
+    /// stalls, or the entry is larger than `maxBytes` (unzip is killed at the
+    /// cap; a truncated XML body is useless, so nothing is returned).
+    static func unzipEntry(_ url: URL, _ entry: String,
+                           maxBytes: Int = maxEntryBytes) -> Data? {
+        // `--` so a file whose path starts with "-" isn't read as an option.
+        // One byte past the cap tells "exactly at the cap" from "over it".
+        let result = ExternalTools.exec("/usr/bin/unzip", ["-p", "--", url.path, entry],
+                                        maxBytes: maxBytes + 1, timeout: unzipTimeout)
+        guard result.succeeded, !result.stdout.isEmpty, result.stdout.count <= maxBytes else { return nil }
+        return result.stdout
     }
 
     // MARK: - Parser state

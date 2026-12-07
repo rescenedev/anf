@@ -12,12 +12,15 @@ enum DocumentText {
     /// Pages to walk per PDF — bounds extraction time on thousand-page scans.
     private static let pdfPageCap = 200
 
-    static func extract(_ url: URL) -> String? {
+    /// `cancel`: set when the caller no longer wants the result (the inspector
+    /// selection moved on). Extraction stops at the next stage boundary and the
+    /// running `unzip` is killed; the partial result must then be discarded.
+    static func extract(_ url: URL, cancel: CancelFlag? = nil) -> String? {
         let ext = url.pathExtension.lowercased()
-        if ext == "pdf" { return extractPDF(url) }
+        if ext == "pdf" { return extractPDF(url, cancel: cancel) }
         guard canExtract(ext),
               FileManager.default.isExecutableFile(atPath: "/usr/bin/unzip") else { return nil }
-        if ext == "xlsx" { return extractXLSX(url) }
+        if ext == "xlsx" { return extractXLSX(url, cancel: cancel) }
         let pattern: String
         switch ext {
         case "hwpx": pattern = "Contents/*.xml"
@@ -26,9 +29,9 @@ enum DocumentText {
         default:     pattern = "*.xml"
         }
         let cmd = "unzip -p \(shq(url.path)) \(shq(pattern)) 2>/dev/null"
-        let raw = ExternalTools.run("/bin/sh", ["-c", cmd], maxLines: 200_000, timeout: 8)
+        let raw = ExternalTools.run("/bin/sh", ["-c", cmd], maxLines: 200_000, timeout: 8, cancel: cancel)
             .joined(separator: "\n")
-        guard !raw.isEmpty else { return nil }
+        guard !raw.isEmpty, cancel?.isSet != true else { return nil }
         return strip(raw)
     }
 
@@ -37,10 +40,11 @@ enum DocumentText {
     }
 
     /// PDFKit text layer (no OCR — image-only scans have no text to extract).
-    private static func extractPDF(_ url: URL) -> String? {
+    private static func extractPDF(_ url: URL, cancel: CancelFlag? = nil) -> String? {
         guard let doc = PDFDocument(url: url), !doc.isLocked else { return nil }
         var parts: [String] = []
         for i in 0 ..< min(doc.pageCount, pdfPageCap) {
+            if cancel?.isSet == true { return nil }
             if let s = doc.page(at: i)?.string, !s.isEmpty { parts.append(s) }
         }
         let joined = parts.joined(separator: "\n")
@@ -53,12 +57,13 @@ enum DocumentText {
     /// indices against xl/sharedStrings.xml. The old path dumped ONLY sharedStrings
     /// with no separators, so every cell glued into one run-on line and numeric /
     /// inline-string sheets showed nothing. Internal so unit tests can drive it.
-    static func extractXLSX(_ url: URL) -> String? {
-        let shared = xlsxSharedStrings(url)
+    static func extractXLSX(_ url: URL, cancel: CancelFlag? = nil) -> String? {
+        let shared = xlsxSharedStrings(url, cancel: cancel)
         var lines: [String] = []
         let sheetCap = 8
-        for sheet in unzipList(url, glob: "xl/worksheets/sheet*.xml").sorted().prefix(sheetCap) {
-            guard let xml = unzipEntry(url, sheet) else { continue }
+        for sheet in unzipList(url, glob: "xl/worksheets/sheet*.xml", cancel: cancel).sorted().prefix(sheetCap) {
+            if cancel?.isSet == true { return nil }
+            guard let xml = unzipEntry(url, sheet, cancel: cancel) else { continue }
             for row in xlsxFragments(xml, tag: "row") {
                 let cells = xlsxFragments(row.body, tag: "c").map { xlsxCellValue(attrs: $0.attrs, body: $0.body, shared: shared) }
                 let line = cells.joined(separator: "\t")
@@ -72,14 +77,14 @@ enum DocumentText {
         return body.isEmpty ? nil : body
     }
 
-    private static func xlsxSharedStrings(_ url: URL) -> [String] {
-        guard let xml = unzipEntry(url, "xl/sharedStrings.xml") else { return [] }
+    private static func xlsxSharedStrings(_ url: URL, cancel: CancelFlag?) -> [String] {
+        guard let xml = unzipEntry(url, "xl/sharedStrings.xml", cancel: cancel) else { return [] }
         // A shared string may be several rich-text runs: <si><r><t>a</t></r><r><t>b</t></r></si>.
         return xlsxFragments(xml, tag: "si").map { xlsxTexts(in: $0.body).joined() }
     }
 
     private static func xlsxCellValue(attrs: String, body: String, shared: [String]) -> String {
-        switch xlsxAttr("t", in: attrs) {
+        switch xlsxTypeAttr(in: attrs) {
         case "s":   // shared-string index
             let v = xlsxFirstTag("v", in: body).trimmingCharacters(in: .whitespacesAndNewlines)
             if let i = Int(v), i >= 0, i < shared.count { return shared[i] }
@@ -91,10 +96,24 @@ enum DocumentText {
         }
     }
 
+    /// Compiled once. These ran through `NSRegularExpression(pattern:)` per
+    /// row AND per cell — a 50k-cell sheet compiled ~150k regexes, which cost
+    /// far more than the matching itself.
+    private static let xlsxFragmentRegexes: [String: NSRegularExpression] = {
+        var out: [String: NSRegularExpression] = [:]
+        for tag in ["row", "c", "si", "t", "v"] { out[tag] = xlsxFragmentRegex(tag) }
+        return out
+    }()
+    private static let xlsxTypeAttrRegex = try? NSRegularExpression(pattern: "\\bt=\"([^\"]*)\"")
+
+    private static func xlsxFragmentRegex(_ tag: String) -> NSRegularExpression? {
+        try? NSRegularExpression(pattern: "<\(tag)(\\s[^>]*)?>(.*?)</\(tag)>",
+                                 options: [.dotMatchesLineSeparators])
+    }
+
     /// `<tag …>body</tag>` fragments (attrs + body), self-closing tags skipped.
     private static func xlsxFragments(_ xml: String, tag: String) -> [(attrs: String, body: String)] {
-        guard let re = try? NSRegularExpression(pattern: "<\(tag)(\\s[^>]*)?>(.*?)</\(tag)>",
-                                                options: [.dotMatchesLineSeparators]) else { return [] }
+        guard let re = xlsxFragmentRegexes[tag] ?? xlsxFragmentRegex(tag) else { return [] }
         let ns = xml as NSString
         return re.matches(in: xml, range: NSRange(location: 0, length: ns.length)).map { m in
             let a = m.range(at: 1).location != NSNotFound ? ns.substring(with: m.range(at: 1)) : ""
@@ -110,8 +129,9 @@ enum DocumentText {
         xlsxFragments(body, tag: tag).first?.body ?? ""
     }
 
-    private static func xlsxAttr(_ name: String, in attrs: String) -> String {
-        guard let re = try? NSRegularExpression(pattern: "\\b\(name)=\"([^\"]*)\"") else { return "" }
+    /// The cell's `t="…"` type attribute ("s", "inlineStr", "str", …).
+    private static func xlsxTypeAttr(in attrs: String) -> String {
+        guard let re = xlsxTypeAttrRegex else { return "" }
         let ns = attrs as NSString
         if let m = re.firstMatch(in: attrs, range: NSRange(location: 0, length: ns.length)) {
             return ns.substring(with: m.range(at: 1))
@@ -119,15 +139,17 @@ enum DocumentText {
         return ""
     }
 
-    private static func unzipEntry(_ url: URL, _ entry: String) -> String? {
+    private static func unzipEntry(_ url: URL, _ entry: String, cancel: CancelFlag?) -> String? {
         let cmd = "unzip -p \(shq(url.path)) \(shq(entry)) 2>/dev/null"
-        let raw = ExternalTools.run("/bin/sh", ["-c", cmd], maxLines: 200_000, timeout: 8).joined(separator: "\n")
+        let raw = ExternalTools.run("/bin/sh", ["-c", cmd], maxLines: 200_000, timeout: 8, cancel: cancel)
+            .joined(separator: "\n")
         return raw.isEmpty ? nil : raw
     }
 
-    private static func unzipList(_ url: URL, glob: String) -> [String] {
+    private static func unzipList(_ url: URL, glob: String, cancel: CancelFlag?) -> [String] {
         let cmd = "unzip -Z1 \(shq(url.path)) \(shq(glob)) 2>/dev/null"
-        return ExternalTools.run("/bin/sh", ["-c", cmd], maxLines: 1000, timeout: 8).filter { !$0.isEmpty }
+        return ExternalTools.run("/bin/sh", ["-c", cmd], maxLines: 1000, timeout: 8, cancel: cancel)
+            .filter { !$0.isEmpty }
     }
 
     /// XML entity decode, `&amp;` LAST so "&amp;lt;" doesn't collapse to "<".
@@ -197,9 +219,14 @@ struct DocumentTextPreview: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .task(id: url) {
             loading = true
-            text = await Task.detached(priority: .userInitiated) {
-                DocumentTextCache.shared.text(for: url)
-            }.value
+            let target = url
+            // unzip + waitUntilExit / the cache's NSCondition wait block their
+            // thread: preview queue, not the cooperative pool (see PreviewWork).
+            let result = await PreviewWork.run { cancel in
+                DocumentTextCache.shared.text(for: target, cancel: cancel)
+            }
+            guard let extracted = result, !Task.isCancelled else { return }
+            text = extracted
             loading = false
         }
     }

@@ -100,7 +100,7 @@ func runFixVerificationTests() {
             FileUndo.shared.record(.trash([(original: file, trashed: trashed)]))
 
             let beforeRedo = FileUndo.shared.redoStack.count
-            T.expect(FileUndo.shared.undo(), "undo (restore from trash) reports success (FU-001)")
+            T.expect(undoAndSettle(), "undo (restore from trash) reports success (FU-001)")
             T.expect(fm.fileExists(atPath: file.path),
                      "file is restored to original path (FU-001)")
 

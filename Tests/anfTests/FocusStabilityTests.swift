@@ -139,7 +139,7 @@ func runFocusStabilityTests() {
             let left = (try? fm.contentsOfDirectory(atPath: dir.path))?.count ?? -1
             T.equal(left, 0, "all 30 items were trashed by the concurrent workers")
             // The batch is one undo step — ⌘Z brings everything back.
-            _ = FileUndo.shared.undo()
+            _ = undoAndSettle()
             let restored = (try? fm.contentsOfDirectory(atPath: dir.path))?.count ?? -1
             T.equal(restored, 30, "undo restores the whole batch")
         }

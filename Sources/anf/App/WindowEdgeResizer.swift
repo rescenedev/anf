@@ -78,6 +78,16 @@ final class WindowEdgeResizer: NSView {
             // non-Sendable result and a Swift 6 error.
             nonisolated(unsafe) let event = event
             let consumed = MainActor.assumeIsolated { () -> Bool in
+                // A drag must always be able to END. The palette gate used to
+                // return before the mouse-up below (⌘K mid-drag), and a mouse-up
+                // lost to app deactivation never arrives at all — either way
+                // `dragEdges` stuck, drag suppression stayed on for every window,
+                // and the next unrelated drag resized from a stale start frame.
+                if !self.dragEdges.isEmpty,
+                   event.type == .leftMouseUp || event.type == .leftMouseDown {
+                    self.mouseUp(with: event)
+                    if event.type == .leftMouseUp { return true }
+                }
                 if InputGate.modalActive { return false }
                 // Keep the overlay matched to the frame view: when the window is
                 // resized (e.g. moved to a larger external display) a stale bounds

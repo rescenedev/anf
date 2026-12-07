@@ -41,14 +41,19 @@ struct TextFilePreview: View {
         }
         .task(id: "\(url.path)|\(fontSize)") {
             let cap = byteCap, ext = url.pathExtension, size = fontSize
-            let loaded = await Task.detached(priority: .userInitiated) { () -> Handoff<(String, NSAttributedString?, Bool)> in
-                guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else {
+            // Bounded read (never the whole file — see BoundedFileRead) on the
+            // preview queue; nil = the selection moved on, keep what's shown
+            // until the next file's result replaces it.
+            let target = url
+            let result = await PreviewWork.run { cancel -> Handoff<(String, NSAttributedString?, Bool)> in
+                guard let read = BoundedFileRead.read(target, cap: cap, isCancelled: { cancel.isSet }) else {
                     return Handoff(("", nil, false))
                 }
-                let slice = data.prefix(cap)
-                let s = TextDecoding.string(from: slice)
-                return Handoff((s, CodeHighlight.highlight(s, ext: ext, fontSize: size), data.count > cap))
-            }.value.value
+                let s = TextDecoding.string(from: read.data)
+                if cancel.isSet { return Handoff(("", nil, false)) }
+                return Handoff((s, CodeHighlight.highlight(s, ext: ext, fontSize: size), read.truncated))
+            }
+            guard let loaded = result?.value, !Task.isCancelled else { return }
             text = loaded.0
             rich = loaded.1
             truncated = loaded.2

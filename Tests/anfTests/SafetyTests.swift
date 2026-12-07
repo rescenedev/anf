@@ -27,11 +27,11 @@ func runSafetyTests() {
                 try fm.moveItem(at: a, to: b)
                 FileUndo.shared.record(.move([(from: a, to: b)]))
 
-                T.expect(FileUndo.shared.undo(), "undo reports success")
+                T.expect(undoAndSettle(), "undo reports success")
                 T.expect(fm.fileExists(atPath: a.path), "undo restored original name")
                 T.expect(!fm.fileExists(atPath: b.path), "renamed file gone after undo")
 
-                T.expect(FileUndo.shared.redo(), "redo reports success")
+                T.expect(redoAndSettle(), "redo reports success")
                 T.expect(fm.fileExists(atPath: b.path), "redo re-applied the move")
             } catch { T.expect(false, "setup threw: \(error)") }
         }

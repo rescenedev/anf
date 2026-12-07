@@ -45,7 +45,7 @@ func runFileOpsEdgeTests() {
             T.isNil(FileOperations.rename(gamma, to: "   "), "blank name → refused")
 
             // The ONE successful rename above is the newest undo record.
-            T.expect(FileUndo.shared.undo(), "undo of the rename reports success")
+            T.expect(undoAndSettle(), "undo of the rename reports success")
             T.expect(fm.fileExists(atPath: alpha.path), "undo restores the original folder name")
             try? fm.removeItem(at: beta)
             try? fm.removeItem(at: alpha)
@@ -76,7 +76,7 @@ func runFileOpsEdgeTests() {
             pump { finished }
             T.expect(fm.fileExists(atPath: b.appendingPathComponent("x.txt").path), "the file moved to b")
             T.expect(!fm.fileExists(atPath: x.path), "…and left a")
-            T.expect(FileUndo.shared.undo(), "undo of the move reports success")
+            T.expect(undoAndSettle(), "undo of the move reports success")
             T.equal((try? String(contentsOf: x, encoding: .utf8)), "payload",
                     "undo moved it back to a with its content intact")
             T.expect(!fm.fileExists(atPath: b.appendingPathComponent("x.txt").path),
@@ -98,7 +98,7 @@ func runFileOpsEdgeTests() {
                     "the existing file is NOT overwritten")
             T.equal((try? String(contentsOf: b.appendingPathComponent("x 2.txt"), encoding: .utf8)), "new",
                     "the incoming copy keeps both as 'x 2.txt'")
-            T.expect(FileUndo.shared.undo(), "undo of the copy reports success")
+            T.expect(undoAndSettle(), "undo of the copy reports success")
             T.expect(!fm.fileExists(atPath: b.appendingPathComponent("x 2.txt").path),
                      "undo removes only the new copy")
             T.expect(fm.fileExists(atPath: b.appendingPathComponent("x.txt").path),

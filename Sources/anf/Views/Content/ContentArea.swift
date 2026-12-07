@@ -40,7 +40,18 @@ struct ContentArea: View {
                 RemoteErrorState(protocolName: model.isSFTP ? "SFTP" : "FTP",
                                  message: err) { model.reload() }
             } else if !model.isLoading && model.items.isEmpty {
-                if model.accessDenied {
+                if model.folderMissing {
+                    // Deleted/renamed/unmounted under us — not a permission
+                    // problem, and not a folder that merely happens to be empty.
+                    VStack(spacing: 10) {
+                        Image(systemName: "questionmark.folder")
+                            .font(.system(size: 44)).foregroundStyle(.tertiary)
+                        Text(L("This folder no longer exists", "이 폴더가 더 이상 존재하지 않습니다"))
+                            .font(.title3).foregroundStyle(.secondary)
+                        Text(L("It was moved, renamed or deleted.", "이동되었거나 이름이 바뀌었거나 삭제되었습니다."))
+                            .font(.system(size: 12)).foregroundStyle(.tertiary)
+                    }
+                } else if model.accessDenied {
                     VStack(spacing: 10) {
                         Image(systemName: "lock.fill")
                             .font(.system(size: 44)).foregroundStyle(.tertiary)

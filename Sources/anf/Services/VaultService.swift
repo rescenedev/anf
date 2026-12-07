@@ -175,9 +175,60 @@ enum VaultService {
     /// report `true` (unsafe) — callers must not destroy data on an unverifiable
     /// repo. (`run` returns empty stdout, never nil, on failure, so detect failure
     /// via the exit code of rev-parse — V-002-B.)
+    ///
+    /// The same goes for `git status` itself: a status that timed out or failed
+    /// prints nothing, and "nothing" used to read as "clean" — green-lighting a
+    /// delete on a tree nobody had verified. Only a status that ran to completion
+    /// and printed nothing counts as clean.
     static func hasUncommittedChanges(at folder: URL) -> Bool {
         guard runStatus(["rev-parse", "--git-dir"], folder: folder) == 0 else { return true }
-        return !run(["status", "--porcelain"], folder: folder).isEmpty
+        guard let changes = runChecked(["status", "--porcelain"], folder: folder) else { return true }
+        return !changes.isEmpty
+    }
+
+    /// Of `targets` (inside the vault `folder`), the relative paths whose content
+    /// a snapshot does NOT hold, so callers about to destroy them can refuse or
+    /// warn instead of trusting a "snapshot taken" that silently skipped them:
+    ///
+    /// - nested git repositories — `git add` records one as a contentless
+    ///   gitlink (a commit id), never its files;
+    /// - anything matched by an ignore rule (the folder's own `.gitignore`).
+    ///
+    /// Returns nil when git couldn't answer — treat that as "can't prove it".
+    static func unprotectedPaths(among targets: [URL], at folder: URL) -> [String]? {
+        let root = folder.standardizedFileURL.path
+        let relative = targets.map { $0.standardizedFileURL.path }
+            .filter { FileIndex.isUnder($0, root) && $0 != root }
+            .map { String($0.dropFirst(root.count + (root.hasSuffix("/") ? 0 : 1))) }
+        guard !relative.isEmpty else { return [] }
+        // Under gitLock: a background snapshot rewrites the index these read.
+        // --literal-pathspecs: file names are data, not glob/magic patterns.
+        let answers = gitLock.sync { () -> (staged: [String], status: [String])? in
+            guard let staged = runChecked(["--literal-pathspecs", "ls-files", "--stage", "--"] + relative,
+                                          folder: folder),
+                  let status = runChecked(["--literal-pathspecs", "status", "--porcelain", "--ignored",
+                                           "--"] + relative, folder: folder) else { return nil }
+            return (staged, status)
+        }
+        guard let (staged, status) = answers else { return nil }
+        // `ls-files --stage`: "<mode> <hash> <stage>\t<path>"; 160000 = gitlink.
+        let gitlinks = staged.filter { $0.hasPrefix("160000 ") }
+            .compactMap { $0.split(separator: "\t", maxSplits: 1).last.map(String.init) }
+        // The vault's own ignore list hides OS metadata (.DS_Store, ._*): that is
+        // not user content, and nearly every folder Finder has touched holds one —
+        // counting it made deleting any ordinary folder look unprotected.
+        let ignored = status.filter { $0.hasPrefix("!! ") }.map { String($0.dropFirst(3)) }
+            .filter { !isSystemMetadata($0) }
+        return gitlinks + ignored
+    }
+
+    /// A path (as git prints it) whose last component is macOS bookkeeping the
+    /// vault deliberately never stores — see `defaultIgnore`.
+    static func isSystemMetadata(_ gitPath: String) -> Bool {
+        let unquoted = gitPath.trimmingCharacters(in: CharacterSet(charactersIn: "\""))
+        let name = (unquoted.hasSuffix("/") ? String(unquoted.dropLast()) : unquoted)
+            .split(separator: "/").last.map(String.init) ?? unquoted
+        return [".DS_Store", ".AppleDouble", ".LSOverride"].contains(name) || name.hasPrefix("._")
     }
 
     /// Stage everything and commit, but ONLY if there are changes (an empty
@@ -189,7 +240,13 @@ enum VaultService {
 
     /// Snapshot body without taking `gitLock` — for callers already holding it.
     private static func snapshotLocked(at folder: URL, label: String) -> Bool {
-        _ = run(["add", "--all"], folder: folder)
+        // A staging pass that failed or was cut off by its timeout has staged an
+        // arbitrary SUBSET. Committing that and reporting "snapshot taken" would
+        // tell the delete-protection the files are safe when most were never
+        // stored — so no commit, and the caller sees a failed snapshot.
+        guard runStatus(["add", "--all"], folder: folder, timeout: stagingTimeout) == 0 else {
+            return false
+        }
         // `git diff --cached --quiet` exits 1 when there's something staged.
         if runStatus(["diff", "--cached", "--quiet"], folder: folder) == 0 {
             return false   // nothing changed
@@ -244,8 +301,9 @@ enum VaultService {
                     // captured → refuse rather than clobber (V-001-A/V-002-B). `run`
                     // returns empty stdout (not nil) on failure, so gate on rev-parse.
                     guard runStatus(["rev-parse", "--git-dir"], folder: folder) == 0 else { return false }
-                    let dirty = !run(["status", "--porcelain", "--", relativePath], folder: folder).isEmpty
-                    if dirty { return false }
+                    // A status that failed or timed out proves nothing → refuse too.
+                    guard let changes = runChecked(["status", "--porcelain", "--", relativePath],
+                                                   folder: folder), changes.isEmpty else { return false }
                 }
             }
             // `git checkout <hash> -- <path>` writes the file back to the work tree.
@@ -272,7 +330,13 @@ enum VaultService {
         // can't match it on disk (every non-ASCII file looked "deleted") and
         // restore checked out a quoted path that doesn't exist — recovery was
         // broken for every non-ASCII name. Emitting paths verbatim fixes both.
-        let quoting = ["-c", "core.quotePath=false"]
+        //
+        // `core.excludesFile=/dev/null`: the user's GLOBAL ignore file (often
+        // `*.log`, `.env`, `build/`…) applied to vaults too, so those files were
+        // never stored while snapshots still reported success — exactly the
+        // silent gap V-003 forbids. A vault's ignore rules are its own
+        // `.gitignore` only.
+        let quoting = ["-c", "core.quotePath=false", "-c", "core.excludesFile=/dev/null"]
         if isVaultIsolated(folder) {
             return quoting + ["--git-dir", folder.appendingPathComponent("\(isolatedDir)/.git").path,
                               "--work-tree", folder.path, "-C", folder.path]
@@ -280,28 +344,39 @@ enum VaultService {
         return quoting + ["-C", folder.path]
     }
 
-    /// stdout lines; empty on failure. Success/failure must be judged with
-    /// `runStatus` — an Optional return here only ever produced dead `!= nil`
-    /// checks, because ExternalTools.run never returns nil (V-002-B).
+    /// Ordinary git calls. Staging hashes every changed file, so it gets far
+    /// longer: a first snapshot of a folder with large media is legitimately slow.
+    private static let gitTimeout: TimeInterval = 60
+    private static let stagingTimeout: TimeInterval = 30 * 60
+
+    /// stdout lines; empty on failure. Use ONLY where an empty answer is harmless
+    /// (timeline, deleted-file list). Anything that guards user data must use
+    /// `runChecked`/`runStatus`, which can tell "nothing" from "didn't work".
     private static func run(_ args: [String], folder: URL) -> [String] {
-        ExternalTools.run(git, base(folder) + args, maxLines: 100_000, timeout: 60)
+        ExternalTools.run(git, base(folder) + args, maxLines: 100_000, timeout: gitTimeout)
+    }
+
+    /// stdout lines, or nil unless git ran to completion and exited 0 — a
+    /// timeout, a crash and a non-zero exit are all "no answer", never "empty".
+    private static func runChecked(_ args: [String], folder: URL) -> [String]? {
+        let result = ExternalTools.exec(git, base(folder) + args, timeout: gitTimeout)
+        return result.succeeded ? result.lines() : nil
     }
 
     /// Run for the EXIT CODE (used for `diff --quiet`, `checkout`, `init`).
-    private static func runStatus(_ args: [String], folder: URL) -> Int32 {
-        rawStatus(base(folder) + args)
+    private static func runStatus(_ args: [String], folder: URL,
+                                  timeout: TimeInterval = gitTimeout) -> Int32 {
+        rawStatus(base(folder) + args, timeout: timeout)
     }
 
     /// Exit code with the args verbatim — for the init path, where base() can't
     /// route to the isolated store yet (it doesn't exist until init succeeds).
-    private static func rawStatus(_ args: [String]) -> Int32 {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: git)
-        p.arguments = args
-        p.standardOutput = FileHandle.nullDevice
-        p.standardError = FileHandle.nullDevice
-        do { try p.run(); p.waitUntilExit(); return p.terminationStatus }
-        catch { return -1 }
+    /// -1 when git couldn't be started, was killed, or outran `timeout` (it used
+    /// to wait forever — holding `gitLock`, and with it every other vault).
+    private static func rawStatus(_ args: [String], timeout: TimeInterval = gitTimeout) -> Int32 {
+        let result = ExternalTools.exec(git, args, discardOutput: true, timeout: timeout)
+        guard result.end == .exited, let status = result.status else { return -1 }
+        return status
     }
 }
 

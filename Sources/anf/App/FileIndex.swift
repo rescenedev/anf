@@ -73,7 +73,7 @@ final class FileIndex {
     }
 
     private func reset() {
-        stopWatching(); task?.cancel()
+        stopWatching(); task?.cancel(); task = nil
         root = nil; ready = false; paths = []; lowerPaths = []; generation &+= 1
     }
 
@@ -86,13 +86,26 @@ final class FileIndex {
         task = Task { [weak self] in
             // Volume check + scan both OFF-main (resourceValues blocks on a stale
             // mount). `skip` = network volume → don't index (N-009).
-            let scanned = await Task.detached(priority: .utility) { () -> (skip: Bool, paths: [String], lower: [String]) in
+            //
+            // On a GCD thread with a cancel flag (BlockingWork), not Task.detached:
+            // `task?.cancel()` never reached a detached scan, so a superseded one
+            // ran its 20 s `fd` to the end AND overwrote the checkpoint with the
+            // old root's listing afterwards.
+            let scanned = await BlockingWork.run(qos: .utility) { cancel -> (skip: Bool, paths: [String], lower: [String]) in
                 guard FileTransfer.isLocalVolume(URL(fileURLWithPath: rootPath)) else { return (true, [], []) }
-                let u = FileIndex.scan(path: rootPath)
-                FileIndex.saveCache(root: rootPath, paths: u.paths)
+                let u = FileIndex.scan(path: rootPath, cancel: cancel)
+                // A cancelled scan is partial (fd was killed mid-walk): never
+                // persist it over a good checkpoint.
+                if cancel.isSet { return (false, [], []) }
+                // An EMPTY scan never replaces a checkpoint: it is what a slow
+                // first `fd` lookup (ToolPathCache gives up after 1 s) or a failed
+                // run looks like, and a real empty root loses nothing by it.
+                if !u.paths.isEmpty { FileIndex.saveCache(root: rootPath, paths: u.paths) }
                 return (false, u.paths, u.lower)
-            }.value
-            guard let self else { return }
+            }
+            // Superseded: a newer refresh owns `task` and the index now — touching
+            // either here cleared the newer scan's in-flight marker.
+            guard let self, !Task.isCancelled else { return }
             self.task = nil            // in-flight marker for build()'s guard
             guard self.root == rootPath else { return }
             if scanned.skip {
@@ -220,7 +233,7 @@ final class FileIndex {
         path == root || path.hasPrefix(root.hasSuffix("/") ? root : root + "/")
     }
 
-    nonisolated private static func scan(path: String) -> (paths: [String], lower: [String]) {
+    nonisolated private static func scan(path: String, cancel: CancelFlag) -> (paths: [String], lower: [String]) {
         let cap = 300_000
         guard let fd = ExternalTools.path("fd") else { return ([], []) }
         let lines = ExternalTools.run(fd, [
@@ -233,7 +246,8 @@ final class FileIndex {
             "--exclude", "target", "--exclude", ".build", "--exclude", "build",
             "--exclude", "dist", "--exclude", ".venv", "--exclude", "Pods",
             "--max-results", "\(cap)", ".", path
-        ], maxLines: cap, timeout: 20.0)
+        // 300k paths can exceed the default byte cap; the line cap is the bound here.
+        ], maxLines: cap, timeout: 20.0, maxBytes: 512 << 20, cancel: cancel)
         // Share storage when normalization is a no-op (most ASCII paths): the
         // lowered array then references the same String buffers instead of
         // doubling index memory.

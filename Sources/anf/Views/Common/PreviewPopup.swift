@@ -78,6 +78,7 @@ final class PreviewPopup: NSObject {
                          styleMask: [.titled, .closable, .resizable, .utilityWindow],
                          backing: .buffered, defer: false)
         w.title = L("Preview", "미리보기")
+        w.drivesBrowserKeys = true             // arrows/Space keep moving the file cursor
         w.isFloatingPanel = true               // always-on-top by default (the ask)
         w.hidesOnDeactivate = false
         w.isReleasedWhenClosed = false

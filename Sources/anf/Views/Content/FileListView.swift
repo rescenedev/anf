@@ -39,14 +39,21 @@ struct FileListView: NSViewRepresentable {
         addColumn(table, "size", L("Size", "크기"), min: 70, width: 90)
         addColumn(table, "kind", L("Kind", "종류"), min: 90, width: 160)
 
-        table.sortDescriptors = [NSSortDescriptor(key: "name", ascending: true)]
-        // Persist column widths/order across view-mode switches and relaunches.
-        // Without this the table is rebuilt with the default widths every time the
-        // representable is re-made (e.g. toggling icon ↔ list), so a user's column
-        // resize appeared to "reset". Set after the columns exist so AppKit can
-        // match saved widths to their identifiers. (issue #12)
-        table.autosaveName = "anf.fileList.columns"
-        table.autosaveTableColumns = true
+        // Under the sync guard: the delegate is already wired, so both lines
+        // below fire sortDescriptorsDidChange (autosave restores the last
+        // header sort too) — that must not write back into the model here.
+        coord.configuringTable {
+            table.sortDescriptors = [NSSortDescriptor(key: "name", ascending: true)]
+            // Persist column widths/order across view-mode switches and relaunches.
+            // Without this the table is rebuilt with the default widths every time the
+            // representable is re-made (e.g. toggling icon ↔ list), so a user's column
+            // resize appeared to "reset". Set after the columns exist so AppKit can
+            // match saved widths to their identifiers. (issue #12)
+            table.autosaveName = "anf.fileList.columns"
+            table.autosaveTableColumns = true
+            // The header arrow shows the TAB's sort, not whatever was autosaved.
+            table.sortDescriptors = [Self.sortDescriptor(for: model.sort)]
+        }
         coord.table = table
 
         table.backgroundColor = .clear
@@ -59,6 +66,19 @@ struct FileListView: NSViewRepresentable {
         scroll.drawsBackground = false
         coord.applyRowHeight()
         return scroll
+    }
+
+    /// Column sort descriptor mirroring a model sort (inverse of the mapping in
+    /// `sortDescriptorsDidChange`).
+    static func sortDescriptor(for order: SortOrder) -> NSSortDescriptor {
+        let key: String
+        switch order.key {
+        case .name:         key = "name"
+        case .dateModified: key = "date"
+        case .size:         key = "size"
+        case .kind:         key = "kind"
+        }
+        return NSSortDescriptor(key: key, ascending: order.ascending)
     }
 
     private func addColumn(_ table: NSTableView, _ id: String, _ title: String,
@@ -106,6 +126,9 @@ struct FileListView: NSViewRepresentable {
         deinit {
             NotificationCenter.default.removeObserver(self)
         }
+
+        /// Run table setup with the view→model callbacks muted (see makeNSView).
+        func configuringTable(_ body: () -> Void) { syncState.applying(body) }
 
         @objc private func tagsResolved() {
             MainActor.assumeIsolated {
@@ -407,6 +430,11 @@ struct FileListView: NSViewRepresentable {
         // MARK: Sorting
 
         func tableView(_ tableView: NSTableView, sortDescriptorsDidChange old: [NSSortDescriptor]) {
+            // Only a header click is user intent. makeNSView's own descriptor
+            // setup (and the autosave restore) also lands here — writing
+            // model.sort from that overwrote the tab's sort and re-sorted the
+            // listing in the middle of a SwiftUI view update.
+            guard !syncState.isSyncing else { return }
             guard let d = tableView.sortDescriptors.first, let key = d.key else { return }
             let mapped: SortKey
             switch key {
@@ -559,15 +587,33 @@ enum ListDiff {
     static func strategy(old: [FileItem.ID], new: [FileItem.ID]) -> Strategy {
         if new == old { return .visibleRefresh }
         guard !old.isEmpty else { return .reload }
-        let common = Set(new).intersection(Set(old)).count
+        let oldSet = Set(old), newSet = Set(new)
+        let common = newSet.intersection(oldSet).count
         // Mostly-different listing (navigation, filter) → nothing to animate.
         guard common * 2 > max(new.count, old.count) else { return .reload }
         // Same IDs in a different order (sort change) → the diff would be the
         // pathological case, and an animated 26k-row shuffle is useless anyway.
         if common == new.count, common == old.count { return .reload }
+        // Bound the diff by ABSOLUTE size, not just the ratio above: in a 26k
+        // folder a filter keeping 14k rows (or trashing 10k) is ">50% common"
+        // with an edit distance ≈12k — Myers is O(N·D) on main, followed by 12k
+        // animated removeRows: seconds of beachball. This count is the diff's
+        // edit distance when the survivors kept their order (checked next), so
+        // it is known before Myers runs.
+        let changes = (old.count - common) + (new.count - common)
+        guard changes <= maxAnimatedChanges else { return .reload }
+        // A few rows added/removed AND the rest reordered (a sort flip landing
+        // with an FSEvents insert) would still feed Myers a ≈2N edit distance.
+        // Only animate when the surviving rows are in the same relative order.
+        guard old.filter(newSet.contains) == new.filter(oldSet.contains) else { return .reload }
         // Small membership change (file created/renamed/deleted) → animate.
         return .incremental
     }
+
+    /// Most rows the table will insert/remove with animation in one update.
+    /// Past this nobody can follow the animation anyway; a plain reloadData
+    /// (selection re-applied by the caller, scroll position kept) is instant.
+    static let maxAnimatedChanges = 300
 }
 
 final class RoundedRowView: NSTableRowView {

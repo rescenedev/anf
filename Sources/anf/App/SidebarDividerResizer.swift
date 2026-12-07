@@ -50,6 +50,16 @@ final class SidebarDividerResizer: NSView {
             // non-Sendable result and a Swift 6 error.
             nonisolated(unsafe) let event = event
             let consumed = MainActor.assumeIsolated { () -> Bool in
+                // A drag must always be able to END (same reasoning as
+                // WindowEdgeResizer): finish it on mouse-up even while the palette
+                // gate is up, and drop a stale one when a fresh press arrives
+                // because its mouse-up was lost to app deactivation.
+                if self.monitorDragging,
+                   event.type == .leftMouseUp || event.type == .leftMouseDown {
+                    self.monitorDragging = false
+                    self.mouseUp(with: event)
+                    if event.type == .leftMouseUp { return true }
+                }
                 if InputGate.modalActive { return false }
                 switch event.type {
                 case .leftMouseDown:
